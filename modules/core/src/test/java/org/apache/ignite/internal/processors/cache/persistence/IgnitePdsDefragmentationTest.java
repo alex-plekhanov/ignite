@@ -27,10 +27,12 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.UnaryOperator;
@@ -55,6 +57,7 @@ import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.failure.FailureHandler;
 import org.apache.ignite.failure.StopNodeFailureHandler;
 import org.apache.ignite.internal.IgniteEx;
+import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.IgniteInterruptedCheckedException;
 import org.apache.ignite.internal.pagemem.store.PageStoreCollection;
 import org.apache.ignite.internal.processors.cache.CacheGroupContext;
@@ -62,6 +65,8 @@ import org.apache.ignite.internal.processors.cache.persistence.file.FileIOFactor
 import org.apache.ignite.internal.processors.cache.persistence.file.FilePageStore;
 import org.apache.ignite.internal.processors.cache.persistence.filename.CacheFileTree;
 import org.apache.ignite.internal.processors.cache.persistence.filename.NodeFileTree;
+import org.apache.ignite.internal.processors.cache.persistence.defragmentation.IgniteDefragmentation;
+import org.apache.ignite.internal.processors.cluster.DiscoveryDataClusterState;
 import org.apache.ignite.internal.util.lang.IgniteThrowableConsumer;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.maintenance.MaintenanceRegistry;
@@ -138,11 +143,17 @@ public class IgnitePdsDefragmentationTest extends GridCommonAbstractTest {
         }
     }
 
+    /** Starts restarted test nodes in the inactive state. */
+    private boolean startInactive;
+
     /** {@inheritDoc} */
     @Override protected IgniteConfiguration getConfiguration(String igniteInstanceName) throws Exception {
         IgniteConfiguration cfg = super.getConfiguration(igniteInstanceName);
 
         cfg.setConsistentId(igniteInstanceName);
+
+        if (startInactive)
+            cfg.setClusterStateOnStart(ClusterState.INACTIVE);
 
         DataStorageConfiguration dsCfg = new DataStorageConfiguration();
         dsCfg.setWalSegmentSize(4 * 1024 * 1024);
@@ -184,6 +195,295 @@ public class IgnitePdsDefragmentationTest extends GridCommonAbstractTest {
     @Test
     public void testSuccessfulDefragmentation() throws Exception {
         checkSuccessfulDefragmentation();
+    }
+
+    /** @throws Exception If failed. */
+    @Test
+    public void testDefragmentationInInactiveCluster() throws Exception {
+        checkDefragmentationInInactiveCluster(false);
+    }
+
+    /** @throws Exception If failed. */
+    @Test
+    public void testDefragmentationAfterRestartInInactiveCluster() throws Exception {
+        checkDefragmentationInInactiveCluster(true);
+    }
+
+    /** @throws Exception If failed. */
+    private void checkDefragmentationInInactiveCluster(boolean restart) throws Exception {
+        IgniteEx node = startGrid(0);
+
+        node.cluster().state(ClusterState.ACTIVE);
+
+        fillCache(node.cache(DEFAULT_CACHE_NAME));
+
+        NodeFileTree ft = node.context().pdsFolderResolver().fileTree();
+        CacheConfiguration<?, ?> ccfg = node.cachex(DEFAULT_CACHE_NAME).configuration();
+        DataRegionConfiguration regionCfg = node.configuration().getDataStorageConfiguration()
+            .getDefaultDataRegionConfiguration();
+        long maxSize = regionCfg.getMaxSize();
+
+        node.cluster().state(ClusterState.INACTIVE);
+
+        if (restart) {
+            stopGrid(0);
+
+            startInactive = true;
+
+            node = startGrid(0);
+        }
+
+        assertEquals(ClusterState.INACTIVE, node.cluster().state());
+
+        long[] oldPartLen = partitionSizes(ft, ccfg);
+
+        IgniteDefragmentation defragmentation = node.context().defragmentation();
+
+        defragmentation.defragmentLocally(Collections.singletonList(DEFAULT_CACHE_NAME));
+
+        assertFalse(defragmentation.inProgress());
+        assertEquals(PARTS, defragmentation.status().getTotalPartitions());
+        assertEquals(PARTS, defragmentation.status().getProcessedPartitions());
+        assertTrue(defragmentation.status().toString().contains("Local defragmentation completed."));
+
+        assertEquals(ClusterState.INACTIVE, node.cluster().state());
+        assertEquals(maxSize, node.configuration().getDataStorageConfiguration()
+            .getDefaultDataRegionConfiguration().getMaxSize());
+
+        long[] newPartLen = partitionSizes(ft, ccfg);
+
+        for (int p = 0; p < PARTS; p++)
+            assertTrue(newPartLen[p] < oldPartLen[p]);
+
+        node.cluster().state(ClusterState.ACTIVE);
+
+        validateCache(node.cache(DEFAULT_CACHE_NAME));
+        validateLeftovers(ft.cacheTree(ccfg));
+    }
+
+    /** @throws Exception If failed. */
+    @Test
+    public void testCancelDefragmentationInInactiveCluster() throws Exception {
+        IgniteEx node = startGrid(0);
+
+        node.cluster().state(ClusterState.ACTIVE);
+
+        fillCache(node.cache(DEFAULT_CACHE_NAME));
+
+        node.cluster().state(ClusterState.INACTIVE);
+
+        IgniteDefragmentation defragmentation = node.context().defragmentation();
+
+        IgniteInternalFuture<?> future = GridTestUtils.runAsync(() -> {
+            defragmentation.defragmentLocally(Collections.emptyList());
+
+            return null;
+        });
+
+        assertTrue(GridTestUtils.waitForCondition(defragmentation::localDefragmentationInProgress, getTestTimeout()));
+        assertEquals(IgniteDefragmentation.CancelResult.CANCELLED, defragmentation.cancel());
+
+        future.get(getTestTimeout());
+
+        assertFalse(defragmentation.localDefragmentationInProgress());
+
+        // The same local stores can be reopened by another operation and then by normal activation.
+        defragmentation.defragmentLocally(Collections.emptyList());
+
+        node.cluster().state(ClusterState.ACTIVE);
+
+        validateCache(node.cache(DEFAULT_CACHE_NAME));
+    }
+
+    /** @throws Exception If failed. */
+    @Test
+    public void testActivationFailsWhileCoordinatorDefragments() throws Exception {
+        checkActivationFailsDuringDefragmentation(2, Collections.singletonList(0));
+    }
+
+    /** @throws Exception If failed. */
+    @Test
+    public void testActivationFailsWhileOtherServerDefragments() throws Exception {
+        checkActivationFailsDuringDefragmentation(2, Collections.singletonList(1));
+    }
+
+    /** @throws Exception If failed. */
+    @Test
+    public void testActivationFailsWhileMultipleServersDefragment() throws Exception {
+        checkActivationFailsDuringDefragmentation(3, Arrays.asList(0, 1));
+    }
+
+    /**
+     * @param serverCount Number of servers.
+     * @param defragmentingNodes Indexes of the servers that run defragmentation.
+     * @throws Exception If failed.
+     */
+    private void checkActivationFailsDuringDefragmentation(int serverCount, List<Integer> defragmentingNodes)
+        throws Exception {
+        AtomicInteger beforeSwap = new AtomicInteger();
+        AtomicBoolean resume = new AtomicBoolean();
+        List<AtomicReference<File>> markers = new ArrayList<>();
+
+        for (int idx = 0; idx < serverCount; idx++) {
+            AtomicReference<File> marker = new AtomicReference<>();
+
+            markers.add(marker);
+
+            if (defragmentingNodes.contains(idx)) {
+                UnaryOperator<IgniteConfiguration> cfgOp = cfg -> {
+                    DataStorageConfiguration storageCfg = cfg.getDataStorageConfiguration();
+                    FileIOFactory delegate = storageCfg.getFileIOFactory();
+
+                    storageCfg.setFileIOFactory((file, modes) -> {
+                        if (file.equals(marker.get())) {
+                            beforeSwap.incrementAndGet();
+
+                            try {
+                                while (!resume.get())
+                                    Thread.sleep(10);
+                            }
+                            catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+
+                                throw new IOException(e);
+                            }
+                        }
+
+                        return delegate.create(file, modes);
+                    });
+
+                    return cfg;
+                };
+
+                startGrid(idx, cfgOp);
+            }
+            else
+                startGrid(idx);
+        }
+
+        IgniteEx node = grid(defragmentingNodes.get(0));
+        IgniteEx otherNode = grid(IntStream.range(0, serverCount).filter(idx -> !defragmentingNodes.contains(idx))
+            .findFirst().getAsInt());
+
+        node.cluster().state(ClusterState.ACTIVE);
+        awaitPartitionMapExchange();
+
+        fillCache(node.cache(DEFAULT_CACHE_NAME));
+
+        for (int idx : defragmentingNodes) {
+            IgniteEx defragmentingNode = grid(idx);
+            CacheFileTree cft = defragmentingNode.context().pdsFolderResolver().fileTree()
+                .cacheTree(defragmentingNode.cachex(DEFAULT_CACHE_NAME).configuration());
+
+            markers.get(idx).set(cft.defragmentationCompletionMarkerFile());
+        }
+
+        node.cluster().state(ClusterState.INACTIVE);
+        awaitPartitionMapExchange();
+
+        List<IgniteDefragmentation> operations = defragmentingNodes.stream()
+            .map(idx -> grid(idx).context().defragmentation())
+            .collect(Collectors.toList());
+
+        List<IgniteInternalFuture<?>> defrag = new ArrayList<>();
+
+        try {
+            for (IgniteDefragmentation defragmentation : operations)
+                defrag.add(GridTestUtils.runAsync(() -> {
+                    defragmentation.defragmentLocally(Collections.emptyList());
+
+                    return null;
+                }));
+
+            assertTrue(GridTestUtils.waitForCondition(() -> beforeSwap.get() == operations.size(), 10_000));
+
+            for (IgniteEx initiator : Arrays.asList(node, otherNode)) {
+                GridTestUtils.runAsync(() -> {
+                    GridTestUtils.assertThrowsAnyCause(log, () -> {
+                        initiator.cluster().state(ClusterState.ACTIVE);
+
+                        return null;
+                    }, IgniteException.class, "Cannot activate the cluster while local defragmentation is running.");
+
+                    return null;
+                }).get(10, TimeUnit.SECONDS);
+
+                for (IgniteDefragmentation defragmentation : operations)
+                    assertTrue(defragmentation.localDefragmentationInProgress());
+
+                assertTrue(GridTestUtils.waitForCondition(() -> IntStream.range(0, serverCount).allMatch(idx -> {
+                    DiscoveryDataClusterState state = grid(idx).context().state().clusterState();
+
+                    return !state.transition() && state.state() == ClusterState.INACTIVE;
+                }), getTestTimeout()));
+            }
+        }
+        finally {
+            resume.set(true);
+        }
+
+        for (IgniteInternalFuture<?> future : defrag)
+            future.get(getTestTimeout());
+
+        otherNode.cluster().state(ClusterState.ACTIVE);
+        awaitPartitionMapExchange();
+
+        assertEquals(serverCount, node.cluster().forServers().nodes().size());
+
+        validateCache(node.cache(DEFAULT_CACHE_NAME));
+    }
+
+    /** @throws Exception If failed. */
+    @Test
+    public void testFailedDefragmentationAllowsActivation() throws Exception {
+        AtomicReference<File> failMarker = new AtomicReference<>();
+
+        UnaryOperator<IgniteConfiguration> cfgOp = cfg -> {
+            DataStorageConfiguration storageCfg = cfg.getDataStorageConfiguration();
+            FileIOFactory delegate = storageCfg.getFileIOFactory();
+
+            storageCfg.setFileIOFactory((file, modes) -> {
+                if (file.equals(failMarker.get()))
+                    throw new IOException("Test failure before swapping data files");
+
+                return delegate.create(file, modes);
+            });
+
+            return cfg;
+        };
+
+        IgniteEx node = startGrid(0, cfgOp);
+
+        node.cluster().state(ClusterState.ACTIVE);
+
+        fillCache(node.cache(DEFAULT_CACHE_NAME));
+
+        CacheFileTree cft = node.context().pdsFolderResolver().fileTree()
+            .cacheTree(node.cachex(DEFAULT_CACHE_NAME).configuration());
+
+        node.cluster().state(ClusterState.INACTIVE);
+
+        failMarker.set(cft.defragmentationCompletionMarkerFile());
+
+        IgniteDefragmentation defragmentation = node.context().defragmentation();
+
+        GridTestUtils.assertThrowsAnyCause(
+            log,
+            () -> {
+                defragmentation.defragmentLocally(Collections.emptyList());
+
+                return null;
+            },
+            IOException.class,
+            "Test failure before swapping data files"
+        );
+
+        assertFalse(defragmentation.localDefragmentationInProgress());
+        validateLeftovers(cft);
+
+        node.cluster().state(ClusterState.ACTIVE);
+
+        validateCache(node.cache(DEFAULT_CACHE_NAME));
     }
 
     /**
@@ -315,9 +615,8 @@ public class IgnitePdsDefragmentationTest extends GridCommonAbstractTest {
     protected void waitForDefragmentation(int idx) throws IgniteCheckedException {
         IgniteEx ig = grid(idx);
 
-        ((GridCacheDatabaseSharedManager)ig.context().cache().context().database())
-            .defragmentationManager()
-            .completionFuture()
+        ig.context().defragmentation()
+            .maintenanceCompletionFuture()
             .get();
     }
 

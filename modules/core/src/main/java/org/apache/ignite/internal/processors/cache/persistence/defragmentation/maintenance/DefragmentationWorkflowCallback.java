@@ -19,10 +19,9 @@ package org.apache.ignite.internal.processors.cache.persistence.defragmentation.
 
 import java.util.Collections;
 import java.util.List;
-import java.util.function.Function;
-import org.apache.ignite.IgniteLogger;
+import org.apache.ignite.internal.GridKernalContext;
+import org.apache.ignite.internal.processors.cache.persistence.GridCacheDatabaseSharedManager;
 import org.apache.ignite.internal.processors.cache.persistence.defragmentation.CachePartitionDefragmentationManager;
-import org.apache.ignite.internal.processors.failure.FailureProcessor;
 import org.apache.ignite.maintenance.MaintenanceAction;
 import org.apache.ignite.maintenance.MaintenanceWorkflowCallback;
 import org.jetbrains.annotations.NotNull;
@@ -35,31 +34,25 @@ public class DefragmentationWorkflowCallback implements MaintenanceWorkflowCallb
     /** Defragmentation manager. */
     private final CachePartitionDefragmentationManager defrgMgr;
 
-    /** Logger provider. */
-    private final Function<Class<?>, IgniteLogger> logProvider;
+    /** Node context. */
+    private final GridKernalContext ctx;
 
-    /** Failure processor. */
-    private final FailureProcessor failureProc;
-
-    /** */
-    private final String igniteInstanceName;
+    /** Source storage. */
+    private final GridCacheDatabaseSharedManager dbMgr;
 
     /**
-     * @param igniteInstanceName Ignite instance name.
-     * @param logProvider Logger provider.
-     * @param defrgMgr Defragmentation manager.
-     * @param failureProc Failure processor.
+     * @param ctx Node context.
+     * @param dbMgr Source storage.
+     * @param defrgMgr Worker for this maintenance operation.
      */
     public DefragmentationWorkflowCallback(
-        String igniteInstanceName,
-        Function<Class<?>, IgniteLogger> logProvider,
-        CachePartitionDefragmentationManager defrgMgr,
-        FailureProcessor failureProc
+        GridKernalContext ctx,
+        GridCacheDatabaseSharedManager dbMgr,
+        CachePartitionDefragmentationManager defrgMgr
     ) {
-        this.igniteInstanceName = igniteInstanceName;
+        this.ctx = ctx;
+        this.dbMgr = dbMgr;
         this.defrgMgr = defrgMgr;
-        this.logProvider = logProvider;
-        this.failureProc = failureProc;
     }
 
     /** {@inheritDoc} */
@@ -74,6 +67,6 @@ public class DefragmentationWorkflowCallback implements MaintenanceWorkflowCallb
 
     /** {@inheritDoc} */
     @Override public @Nullable MaintenanceAction<Boolean> automaticAction() {
-        return new ExecuteDefragmentationAction(igniteInstanceName, logProvider, defrgMgr, failureProc);
+        return new ExecuteDefragmentationAction(ctx, dbMgr, defrgMgr);
     }
 }

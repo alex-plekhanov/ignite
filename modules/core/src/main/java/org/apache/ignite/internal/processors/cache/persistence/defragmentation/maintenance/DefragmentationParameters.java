@@ -23,12 +23,13 @@ import java.util.List;
 import java.util.stream.Collectors;
 import org.apache.ignite.maintenance.MaintenanceTask;
 
-import static org.apache.ignite.internal.processors.cache.persistence.defragmentation.CachePartitionDefragmentationManager.DEFRAGMENTATION_MNTC_TASK_NAME;
-
 /**
  * Maintenance task for defragmentation.
  */
 public class DefragmentationParameters {
+    /** Maintenance task name for defragmentation. */
+    public static final String DEFRAGMENTATION_MNTC_TASK_NAME = "defragmentationMaintenanceTask";
+
     /** */
     public static final String SEPARATOR = "/";
 

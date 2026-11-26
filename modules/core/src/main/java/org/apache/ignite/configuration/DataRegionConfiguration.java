@@ -157,6 +157,32 @@ public final class DataRegionConfiguration implements Serializable {
     /** Change Data Capture enabled flag. */
     private boolean cdcEnabled;
 
+    /** Creates the default data region configuration. */
+    public DataRegionConfiguration() {
+        // No-op.
+    }
+
+    /** @param cfg Configuration to copy. */
+    public DataRegionConfiguration(DataRegionConfiguration cfg) {
+        name = cfg.name;
+        maxSize = cfg.maxSize;
+        initSize = cfg.initSize;
+        swapPath = cfg.swapPath;
+        pageEvictionMode = cfg.pageEvictionMode;
+        pageReplacementMode = cfg.pageReplacementMode;
+        evictionThreshold = cfg.evictionThreshold;
+        emptyPagesPoolSize = cfg.emptyPagesPoolSize;
+        metricsEnabled = cfg.metricsEnabled;
+        metricsSubIntervalCount = cfg.metricsSubIntervalCount;
+        metricsRateTimeInterval = cfg.metricsRateTimeInterval;
+        persistenceEnabled = cfg.persistenceEnabled;
+        checkpointPageBufSize = cfg.checkpointPageBufSize;
+        lazyMemoryAllocation = cfg.lazyMemoryAllocation;
+        warmUpCfg = cfg.warmUpCfg;
+        memoryAllocator = cfg.memoryAllocator;
+        cdcEnabled = cfg.cdcEnabled;
+    }
+
     /**
      * Gets data region name.
      *

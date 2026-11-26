@@ -253,6 +253,20 @@ public class FilePageStoreManager extends GridCacheSharedManagerAdapter implemen
             doShutdown.run();
     }
 
+    /**
+     * Closes all stores before their files are reopened in the same process.
+     *
+     * @throws IgniteCheckedException If a store could not be closed.
+     */
+    public void closePageStores() throws IgniteCheckedException {
+        IgniteCheckedException err = shutdown(idxCacheStores.values(), false);
+
+        if (err != null)
+            throw err;
+
+        idxCacheStores.clear();
+    }
+
     /** {@inheritDoc} */
     @Override public void stop0(boolean cancel) {
         if (log.isDebugEnabled())

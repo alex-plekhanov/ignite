@@ -48,10 +48,9 @@ import org.apache.ignite.internal.processors.cache.IgniteCacheOffheapManager;
 import org.apache.ignite.internal.processors.cache.IgniteCacheOffheapManager.CacheDataStore;
 import org.apache.ignite.internal.processors.cache.persistence.CacheDataRow;
 import org.apache.ignite.internal.processors.cache.persistence.DataRegion;
-import org.apache.ignite.internal.processors.cache.persistence.GridCacheDatabaseSharedManager;
 import org.apache.ignite.internal.processors.cache.persistence.GridCacheOffheapManager;
 import org.apache.ignite.internal.processors.cache.persistence.GridCacheOffheapManager.GridCacheDataStore;
-import org.apache.ignite.internal.processors.cache.persistence.checkpoint.CheckpointManager;
+import org.apache.ignite.internal.processors.cache.persistence.checkpoint.CheckpointProgress;
 import org.apache.ignite.internal.processors.cache.persistence.checkpoint.CheckpointTimeoutLock;
 import org.apache.ignite.internal.processors.cache.persistence.checkpoint.Checkpointer;
 import org.apache.ignite.internal.processors.cache.persistence.checkpoint.LightweightCheckpointManager;
@@ -80,12 +79,12 @@ import org.apache.ignite.internal.util.collection.IntRWHashMap;
 import org.apache.ignite.internal.util.future.GridCompoundFuture;
 import org.apache.ignite.internal.util.future.GridFinishedFuture;
 import org.apache.ignite.internal.util.future.GridFutureAdapter;
+import org.apache.ignite.internal.util.lang.IgniteThrowableConsumer;
 import org.apache.ignite.internal.util.typedef.internal.CU;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
-import org.apache.ignite.lang.IgniteInClosure;
 import org.apache.ignite.lang.IgniteOutClosure;
-import org.apache.ignite.maintenance.MaintenanceRegistry;
+import org.jetbrains.annotations.Nullable;
 
 import static java.util.Comparator.comparing;
 import static java.util.stream.StreamSupport.stream;
@@ -93,8 +92,6 @@ import static org.apache.ignite.internal.pagemem.PageIdAllocator.FLAG_DATA;
 import static org.apache.ignite.internal.pagemem.PageIdAllocator.FLAG_IDX;
 import static org.apache.ignite.internal.pagemem.PageIdAllocator.INDEX_PARTITION;
 import static org.apache.ignite.internal.processors.cache.persistence.CheckpointState.FINISHED;
-import static org.apache.ignite.internal.processors.cache.persistence.GridCacheDatabaseSharedManager.DEFRAGMENTATION_MAPPING_REGION_NAME;
-import static org.apache.ignite.internal.processors.cache.persistence.GridCacheDatabaseSharedManager.DEFRAGMENTATION_PART_REGION_NAME;
 import static org.apache.ignite.internal.processors.cache.persistence.defragmentation.DefragmentationFileUtils.batchRenameDefragmentedCacheGroupPartitions;
 import static org.apache.ignite.internal.processors.cache.persistence.defragmentation.DefragmentationFileUtils.renameTempIndexFile;
 import static org.apache.ignite.internal.processors.cache.persistence.defragmentation.DefragmentationFileUtils.renameTempPartitionFile;
@@ -107,9 +104,6 @@ import static org.apache.ignite.internal.processors.cache.persistence.defragment
  */
 public class CachePartitionDefragmentationManager {
     /** */
-    public static final String DEFRAGMENTATION_MNTC_TASK_NAME = "defragmentationMaintenanceTask";
-
-    /** */
     private final Set<String> cachesForDefragmentation;
 
     /** */
@@ -118,14 +112,8 @@ public class CachePartitionDefragmentationManager {
     /** Cache shared context. */
     private final GridCacheSharedContext<?, ?> sharedCtx;
 
-    /** Maintenance registry. */
-    private final MaintenanceRegistry mntcReg;
-
     /** Logger. */
     private final IgniteLogger log;
-
-    /** Database shared manager. */
-    private final GridCacheDatabaseSharedManager dbMgr;
 
     /** File page store manager. */
     private final FilePageStoreManager filePageStoreMgr;
@@ -135,9 +123,6 @@ public class CachePartitionDefragmentationManager {
      * during the defragmentation.
      */
     private final LightweightCheckpointManager defragmentationCheckpoint;
-
-    /** Default checkpoint for current node. */
-    private final CheckpointManager nodeCheckpoint;
 
     /** Page size. */
     private final int pageSize;
@@ -150,6 +135,12 @@ public class CachePartitionDefragmentationManager {
 
     /** */
     private final AtomicBoolean cancel = new AtomicBoolean();
+
+    /** Set after all resources owned by this worker have been released. */
+    private boolean resourcesReleased;
+
+    /** Whether the worker reached a cancellation check. */
+    private volatile boolean cancelled;
 
     /** */
     private final Status status = new Status();
@@ -166,36 +157,33 @@ public class CachePartitionDefragmentationManager {
     /**
      * @param cacheNames Names of caches to be defragmented. Empty means "all".
      * @param sharedCtx Cache shared context.
-     * @param dbMgr Database manager.
      * @param filePageStoreMgr File page store manager.
-     * @param nodeCheckpoint Default checkpoint for this node.
+     * @param partDataRegion Region for rewritten partition and index pages.
+     * @param mappingDataRegion Region for mapping old links to new links.
      * @param defragmentationCheckpoint Specific checkpoint for defragmentation.
      * @param pageSize Page size.
      */
     public CachePartitionDefragmentationManager(
         List<String> cacheNames,
         GridCacheSharedContext<?, ?> sharedCtx,
-        GridCacheDatabaseSharedManager dbMgr,
         FilePageStoreManager filePageStoreMgr,
-        CheckpointManager nodeCheckpoint,
+        DataRegion partDataRegion,
+        DataRegion mappingDataRegion,
         LightweightCheckpointManager defragmentationCheckpoint,
         int pageSize,
         int defragmentationThreadPoolSize
-    ) throws IgniteCheckedException {
+    ) {
         cachesForDefragmentation = new HashSet<>(cacheNames);
 
-        this.dbMgr = dbMgr;
         this.filePageStoreMgr = filePageStoreMgr;
         this.pageSize = pageSize;
         this.sharedCtx = sharedCtx;
 
-        this.mntcReg = sharedCtx.kernalContext().maintenanceRegistry();
         this.log = sharedCtx.logger(getClass());
         this.defragmentationCheckpoint = defragmentationCheckpoint;
-        this.nodeCheckpoint = nodeCheckpoint;
 
-        partDataRegion = dbMgr.dataRegion(DEFRAGMENTATION_PART_REGION_NAME);
-        mappingDataRegion = dbMgr.dataRegion(DEFRAGMENTATION_MAPPING_REGION_NAME);
+        this.partDataRegion = partDataRegion;
+        this.mappingDataRegion = mappingDataRegion;
 
         defragmentationThreadPool = new IgniteThreadPoolExecutor(
             "defragmentation-worker",
@@ -205,44 +193,13 @@ public class CachePartitionDefragmentationManager {
             30_000,
             new LinkedBlockingQueue<>()
         );
-
-        completionFut.chain(() -> {
-            linkMapByPart.values().forEach(LinkMap::close);
-
-            linkMapByPart.clear();
-
-            return completionFut.result();
-        });
     }
 
-    /** */
-    public void beforeDefragmentation() throws IgniteCheckedException {
-        // Checkpointer must be enabled so all pages on disk are in their latest valid state.
-        dbMgr.resumeWalLogging();
-
-        dbMgr.onStateRestored(null);
-
-        nodeCheckpoint.forceCheckpoint("beforeDefragmentation", null).futureFor(FINISHED).get();
-
-        // The concurrent default checkpointer has various listeners, interferes with new dedicated
-        // CacheGroupContext for defragmentation and at least clears shared CheckpointProgress#clearCounters().
-        // Should be properly reconfigured and restarted after the defragmentation task to have ability launch
-        // other maintenance tasks after.
-        Checkpointer dfltCheckpointer = nodeCheckpoint.getCheckpointer();
-
-        if (dfltCheckpointer != null && !dfltCheckpointer.isDone()) {
-            if (log.isDebugEnabled())
-                log.debug("Stopping default checkpointer.");
-
-            dfltCheckpointer.shutdownNow();
-        }
-
-        dbMgr.preserveWalTailPointer();
-
-        sharedCtx.wal().onDeActivate(sharedCtx.kernalContext());
-
+    /** Selects the local persistent groups configured for this run. */
+    private void selectCacheGroups() {
         for (CacheGroupContext oldGrpCtx : sharedCtx.cache().cacheGroups()) {
-            if (!oldGrpCtx.cacheType().userCache() || cacheGrpCtxsForDefragmentation.contains(oldGrpCtx))
+            if (!oldGrpCtx.cacheType().userCache() || !oldGrpCtx.persistenceEnabled()
+                || cacheGrpCtxsForDefragmentation.contains(oldGrpCtx))
                 continue;
 
             if (!cachesForDefragmentation.isEmpty()) {
@@ -254,8 +211,115 @@ public class CachePartitionDefragmentationManager {
         }
     }
 
-    /** */
+    /** @throws IgniteCheckedException If defragmentation fails. */
     public void executeDefragmentation() throws IgniteCheckedException {
+        executeDefragmentation(cancelledGroup -> {});
+    }
+
+    /**
+     * @param afterWork Handles successful completion or cancellation after the worker releases its resources.
+     * @throws IgniteCheckedException If the worker or its completion callback fails.
+     */
+    public void executeDefragmentation(IgniteThrowableConsumer<CacheFileTree> afterWork) throws IgniteCheckedException {
+        try {
+            CacheFileTree cancelledGroup;
+
+            try {
+                defragmentationCheckpoint.start();
+
+                selectCacheGroups();
+
+                cancelledGroup = defragmentPartitions();
+            }
+            finally {
+                releaseResources();
+            }
+
+            afterWork.accept(cancelledGroup);
+
+            status.onFinish();
+
+            completionFut.onDone();
+        }
+        catch (Throwable t) {
+            log.error("Defragmentation process failed.", t);
+
+            status.onFinish();
+
+            completionFut.onDone(t);
+
+            throw t;
+        }
+    }
+
+    /** @param error Error that prevented the worker from starting. */
+    public void failPreparation(Throwable error) {
+        try {
+            releaseResources();
+        }
+        catch (Exception e) {
+            error.addSuppressed(e);
+        }
+        finally {
+            status.onFinish();
+
+            completionFut.onDone(error);
+        }
+    }
+
+    /** Stops all workers before releasing the resources they use. */
+    private void releaseResources() throws IgniteCheckedException {
+        try {
+            U.shutdownNow(getClass(), defragmentationThreadPool, log);
+        }
+        finally {
+            try {
+                defragmentationCheckpoint.stop(true);
+            }
+            finally {
+                try {
+                    closeLinkMaps();
+                }
+                finally {
+                    try {
+                        defragmentationPageStores(partDataRegion).closeAll();
+                    }
+                    finally {
+                        defragmentationPageStores(mappingDataRegion).closeAll();
+                    }
+                }
+            }
+        }
+
+        resourcesReleased = true;
+    }
+
+    /** @return Whether it is safe to reopen stores or remove temporary files after execution. */
+    boolean resourcesReleased() {
+        return resourcesReleased;
+    }
+
+    /** Closes the mappings once the index no longer needs them. */
+    private void closeLinkMaps() {
+        linkMapByPart.values().forEach(LinkMap::close);
+
+        linkMapByPart.clear();
+    }
+
+    /** @return Temporary page stores of a defragmentation region. */
+    private PageStoreMap defragmentationPageStores(DataRegion region) {
+        return ((DefragmentationPageReadWriteManager)((PageMemoryEx)region.pageMemory()).pageManager()).pageStoreMap();
+    }
+
+    /** @return Progress of the checkpoint writing temporary defragmentation pages. */
+    public CheckpointProgress checkpointProgress() {
+        Checkpointer checkpointer = defragmentationCheckpoint.getCheckpointer();
+
+        return checkpointer == null ? null : checkpointer.currentProgress();
+    }
+
+    /** @throws IgniteCheckedException If defragmentation fails. */
+    private @Nullable CacheFileTree defragmentPartitions() throws IgniteCheckedException {
         Map<Integer, List<CacheDataStore>> oldStores = new HashMap<>();
 
         for (CacheGroupContext oldGrpCtx : cacheGrpCtxsForDefragmentation) {
@@ -282,13 +346,16 @@ public class CachePartitionDefragmentationManager {
         status.onStart(cacheGrpCtxsForDefragmentation, partitionCnt);
 
         try {
+            checkCancellation();
+
             // Now the actual process starts.
-            IgniteInternalFuture<?> idxDfrgFut = null;
             DataPageEvictionMode prevPageEvictionMode = null;
 
             NodeFileTree ft = sharedCtx.kernalContext().pdsFolderResolver().fileTree();
 
             for (CacheGroupContext oldGrpCtx : cacheGrpCtxsForDefragmentation) {
+                checkCancellation();
+
                 int grpId = oldGrpCtx.groupId();
 
                 CacheFileTree cft = ft.cacheTree(oldGrpCtx.config());
@@ -312,17 +379,12 @@ public class CachePartitionDefragmentationManager {
                         continue;
                     }
 
-                    // We can't start defragmentation of new group on the region that has wrong eviction mode.
-                    // So waiting of the previous cache group defragmentation is inevitable.
                     DataPageEvictionMode curPageEvictionMode = oldGrpCtx.dataRegion().config().getPageEvictionMode();
 
                     if (prevPageEvictionMode == null || prevPageEvictionMode != curPageEvictionMode) {
                         prevPageEvictionMode = curPageEvictionMode;
 
                         partDataRegion.config().setPageEvictionMode(curPageEvictionMode);
-
-                        if (idxDfrgFut != null)
-                            idxDfrgFut.get();
                     }
 
                     IntMap<CacheDataStore> cacheDataStores = new IntHashMap<>();
@@ -406,7 +468,7 @@ public class CachePartitionDefragmentationManager {
                     // A bit too general for now, but I like it more than saving only the last checkpoint future.
                     cmpFut.markInitialized().get();
 
-                    idxDfrgFut = new GridFinishedFuture<>();
+                    IgniteInternalFuture<?> idxDfrgFut = new GridFinishedFuture<>();
 
                     if (filePageStoreMgr.hasIndexStore(grpId)) {
                         defragmentIndexPartition(oldGrpCtx, newGrpCtx);
@@ -419,7 +481,10 @@ public class CachePartitionDefragmentationManager {
                     PageStore oldIdxPageStore = filePageStoreMgr.getStore(grpId, INDEX_PARTITION);
                     long oldSize = oldIdxPageStore.size();
 
-                    idxDfrgFut = idxDfrgFut.chain(() -> {
+                    idxDfrgFut.chain(fut -> {
+                        if (fut.error() != null)
+                            throw new IgniteException(fut.error());
+
                         if (log.isDebugEnabled()) {
                             log.debug(S.toString(
                                 "Index partition defragmented",
@@ -438,78 +503,61 @@ public class CachePartitionDefragmentationManager {
 
                         partPageMem.invalidate(grpId, INDEX_PARTITION);
 
-                        DefragmentationPageReadWriteManager pageMgr = (DefragmentationPageReadWriteManager)partPageMem.pageManager();
-
-                        pageMgr.pageStoreMap().removePageStore(grpId, INDEX_PARTITION);
-
                         PageMemoryEx mappingPageMem = (PageMemoryEx)mappingDataRegion.pageMemory();
+                        long newSize = pageSize + idxAllocationTracker.get() * pageSize; // Includes file header.
 
-                        pageMgr = (DefragmentationPageReadWriteManager)mappingPageMem.pageManager();
+                        closeLinkMaps();
 
-                        pageMgr.pageStoreMap().clear(grpId);
-
-                        renameTempIndexFile(cft);
-
-                        writeDefragmentationCompletionMarker(filePageStoreMgr.getPageStoreFileIoFactory(), cft, log);
+                        for (CacheDataStore store : oldCacheDataStores)
+                            mappingPageMem.invalidate(grpId, store.partId());
 
                         try {
+                            defragmentationPageStores(partDataRegion).closeGroup(grpId);
+                            defragmentationPageStores(mappingDataRegion).closeGroup(grpId);
+
+                            renameTempIndexFile(cft);
+
+                            writeDefragmentationCompletionMarker(
+                                filePageStoreMgr.getPageStoreFileIoFactory(),
+                                cft,
+                                log
+                            );
+
                             for (PageStore store : filePageStoreMgr.getStores(grpId))
                                 store.stop(false);
                         }
-                        catch (Exception e) {
-                            throw new IgniteException("Failed to stop page store for group " + grpId, e);
+                        catch (IgniteCheckedException e) {
+                            throw new IgniteException(
+                                "Failed to finalize defragmented page stores [grpId=" + grpId + ']', e
+                            );
                         }
 
                         batchRenameDefragmentedCacheGroupPartitions(cft);
 
-                        return null;
-                    });
+                        status.onIndexDefragmented(oldGrpCtx, oldSize, newSize);
 
-                    status.onIndexDefragmented(
-                        oldGrpCtx,
-                        oldSize,
-                        pageSize + idxAllocationTracker.get() * pageSize // + file header.
-                    );
+                        return null;
+                    }).get();
                 }
                 catch (DefragmentationCancelledException e) {
-                    DefragmentationFileUtils.deleteLeftovers(cft);
+                    cancelled = true;
 
-                    throw e;
+                    log.info("Defragmentation process has been cancelled.");
+
+                    return cft;
                 }
 
                 status.onCacheGroupFinish(oldGrpCtx);
             }
 
-            if (idxDfrgFut != null)
-                idxDfrgFut.get();
-
-            mntcReg.unregisterMaintenanceTask(DEFRAGMENTATION_MNTC_TASK_NAME);
-
-            status.onFinish();
-
-            completionFut.onDone();
         }
         catch (DefragmentationCancelledException e) {
-            mntcReg.unregisterMaintenanceTask(DEFRAGMENTATION_MNTC_TASK_NAME);
+            cancelled = true;
 
             log.info("Defragmentation process has been cancelled.");
-
-            status.onFinish();
-
-            completionFut.onDone();
         }
-        catch (Throwable t) {
-            log.error("Defragmentation process failed.", t);
 
-            status.onFinish();
-
-            completionFut.onDone(t);
-
-            throw t;
-        }
-        finally {
-            defragmentationCheckpoint.stop(true);
-        }
+        return null;
     }
 
     /**
@@ -585,46 +633,50 @@ public class CachePartitionDefragmentationManager {
         );
 
         //TODO Move inside of defragmentSinglePartition.
-        IgniteInClosure<IgniteInternalFuture<?>> cpLsnr = fut -> {
-            if (fut.error() == null) {
-                if (log.isDebugEnabled()) {
-                    log.debug(S.toString(
-                        "Partition defragmented",
-                        "grpId", cft.groupId(), false,
-                        "partId", partId, false,
-                        "oldPages", oldPageStore.pages(), false,
-                        "newPages", partCtx.partPagesAllocated.get() + 1, false,
-                        "mappingPages", partCtx.mappingPagesAllocated.get() + 1, false,
-                        "pageSize", pageSize, false,
-                        "partFile", cft.defragmentedPartFile(partId).getName(), false,
-                        "workDir", Arrays.toString(cft.storages()), false
-                    ));
-                }
-
-                oldPageMem.invalidate(cft.groupId(), partId);
-
-                partCtx.partPageMemory.invalidate(cft.groupId(), partId);
-
-                pageMgr.pageStoreMap().removePageStore(cft.groupId(), partId); // Yes, it'll be invalid in a second.
-
-                renameTempPartitionFile(cft, partId);
-            }
-        };
-
-        GridFutureAdapter<?> cpFut = defragmentationCheckpoint
+        IgniteInternalFuture<?> checkpoint = defragmentationCheckpoint
             .forceCheckpoint("partition defragmented", null)
             .futureFor(FINISHED);
 
-        cpFut.listen(cpLsnr);
+        cmpFut.add(checkpoint.chain(fut -> {
+            if (fut.error() != null)
+                throw new IgniteException(fut.error());
 
-        cmpFut.add((IgniteInternalFuture<Object>)cpFut);
+            if (log.isDebugEnabled()) {
+                log.debug(S.toString(
+                    "Partition defragmented",
+                    "grpId", cft.groupId(), false,
+                    "partId", partId, false,
+                    "oldPages", oldPageStore.pages(), false,
+                    "newPages", partCtx.partPagesAllocated.get() + 1, false,
+                    "mappingPages", partCtx.mappingPagesAllocated.get() + 1, false,
+                    "pageSize", pageSize, false,
+                    "partFile", cft.defragmentedPartFile(partId).getName(), false,
+                    "workDir", Arrays.toString(cft.storages()), false
+                ));
+            }
+
+            oldPageMem.invalidate(cft.groupId(), partId);
+
+            partCtx.partPageMemory.invalidate(cft.groupId(), partId);
+
+            try {
+                pageMgr.pageStoreMap().closePageStore(cft.groupId(), partId);
+            }
+            catch (IgniteCheckedException e) {
+                throw new IgniteException(e);
+            }
+
+            renameTempPartitionFile(cft, partId);
+
+            return null;
+        }));
 
         return true;
     }
 
     /** */
     public IgniteInternalFuture<?> completionFuture() {
-        return completionFut.chain(() -> null);
+        return completionFut;
     }
 
     /** */
@@ -664,6 +716,28 @@ public class CachePartitionDefragmentationManager {
     }
 
     /**
+     * Resolves completed swaps and removes partial outputs after the source and temporary stores are closed.
+     *
+     * @throws IgniteCheckedException If files cannot be recovered.
+     */
+    public void cleanupFiles() throws IgniteCheckedException {
+        NodeFileTree ft = sharedCtx.kernalContext().pdsFolderResolver().fileTree();
+
+        for (CacheGroupContext grp : cacheGrpCtxsForDefragmentation)
+            DefragmentationFileUtils.beforeInitPageStores(ft.cacheTree(grp.config()));
+    }
+
+    /** @return Whether processing was cancelled before completion. */
+    boolean cancelled() {
+        return cancelled;
+    }
+
+    /** Requests cancellation without waiting for the workers. */
+    public void requestCancellation() {
+        cancel.set(true);
+    }
+
+    /**
      * Cancel the process of defragmentation.
      *
      * @return {@code true} if process was cancelled by this method.
@@ -692,8 +766,23 @@ public class CachePartitionDefragmentationManager {
     }
 
     /** */
-    public Status status() {
-        return status;
+    Status status() {
+        return status.copy();
+    }
+
+    /** @return Number of source partitions. */
+    int totalPartitions() {
+        return status.getTotalPartitionCount();
+    }
+
+    /** @return Number of processed partitions. */
+    int processedPartitions() {
+        return status.getDefragmentedPartitionCount();
+    }
+
+    /** @return Time at which the worker started processing partition stores. */
+    long startTime() {
+        return status.getStartTs();
     }
 
     /**
@@ -1101,21 +1190,21 @@ public class CachePartitionDefragmentationManager {
             skippedGroups = new TreeSet<>();
         }
 
-        /** Copy constructor. */
-        public Status(
-            long startTs,
-            long finishTs,
-            Set<String> scheduledGroups,
-            Map<CacheGroupContext, DefragmentationCacheGroupProgress> progressGroups,
-            Map<CacheGroupContext, DefragmentationCacheGroupProgress> finishedGroups,
-            Set<String> skippedGroups
-        ) {
-            this.startTs = startTs;
-            this.finishTs = finishTs;
-            this.scheduledGroups = scheduledGroups;
-            this.progressGroups = progressGroups;
-            this.finishedGroups = finishedGroups;
-            this.skippedGroups = skippedGroups;
+        /** @param source Live status held under its monitor. */
+        private Status(Status source) {
+            startTs = source.startTs;
+            finishTs = source.finishTs;
+            totalPartitionCount = source.totalPartitionCount;
+            defragmentedPartitionCount = source.defragmentedPartitionCount;
+            scheduledGroups = new TreeSet<>(source.scheduledGroups);
+            skippedGroups = new TreeSet<>(source.skippedGroups);
+            progressGroups = new HashMap<>();
+            finishedGroups = new HashMap<>();
+
+            source.progressGroups.forEach((grp, progress) ->
+                progressGroups.put(grp, new DefragmentationCacheGroupProgress(progress)));
+            source.finishedGroups.forEach((grp, progress) ->
+                finishedGroups.put(grp, new DefragmentationCacheGroupProgress(progress)));
         }
 
         /**
@@ -1201,20 +1290,13 @@ public class CachePartitionDefragmentationManager {
             log.info("Defragmentation process completed. Time: " + (finishTs - startTs) * 1e-3 + "s.");
         }
 
-        /** Copy object.  */
+        /** @return A consistent copy of the worker's current progress. */
         private synchronized Status copy() {
-            return new Status(
-                startTs,
-                finishTs,
-                new HashSet<>(scheduledGroups),
-                new HashMap<>(progressGroups),
-                new HashMap<>(finishedGroups),
-                new HashSet<>(skippedGroups)
-            );
+            return new Status(this);
         }
 
         /** */
-        public long getStartTs() {
+        public synchronized long getStartTs() {
             return startTs;
         }
 
@@ -1244,12 +1326,12 @@ public class CachePartitionDefragmentationManager {
         }
 
         /** */
-        public int getTotalPartitionCount() {
+        public synchronized int getTotalPartitionCount() {
             return totalPartitionCount;
         }
 
         /** */
-        public int getDefragmentedPartitionCount() {
+        public synchronized int getDefragmentedPartitionCount() {
             return defragmentedPartitionCount;
         }
     }
@@ -1273,6 +1355,16 @@ public class CachePartitionDefragmentationManager {
 
         /** Finish timestamp. */
         private long finishTs;
+
+        /** @param source Progress held under the live status monitor. */
+        private DefragmentationCacheGroupProgress(DefragmentationCacheGroupProgress source) {
+            partsTotal = source.partsTotal;
+            partsCompleted = source.partsCompleted;
+            oldSize = source.oldSize;
+            newSize = source.newSize;
+            startTs = source.startTs;
+            finishTs = source.finishTs;
+        }
 
         /** Constructor. */
         public DefragmentationCacheGroupProgress(int parts) {

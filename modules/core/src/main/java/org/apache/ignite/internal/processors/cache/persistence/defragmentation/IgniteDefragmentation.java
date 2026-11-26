@@ -24,6 +24,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import org.apache.ignite.IgniteCheckedException;
+import org.apache.ignite.internal.IgniteInternalFuture;
+import org.apache.ignite.internal.processors.cache.persistence.GridCacheDatabaseSharedManager;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Defragmentation operation service.
@@ -71,6 +74,41 @@ public interface IgniteDefragmentation {
      * @return Timestamp of the beginning of the ongoing defragmentation or 0 if there is none.
      */
     long startTime();
+
+    /**
+     * Runs local defragmentation in a stable inactive cluster.
+     *
+     * @param cacheNames Caches to defragment. An empty list selects all persistent user caches on this node.
+     * @throws IgniteCheckedException If preparation, processing or cleanup fails.
+     */
+    void defragmentLocally(List<String> cacheNames) throws IgniteCheckedException;
+
+    /**
+     * @return Whether a local operation received the cancellation request.
+     * @throws IgniteCheckedException If execution or cleanup fails.
+     */
+    boolean cancelLocalDefragmentation() throws IgniteCheckedException;
+
+    /** @return Whether a local operation owns or is preparing the storage. */
+    boolean localDefragmentationInProgress();
+
+    /** @throws IgniteCheckedException If local defragmentation prevents activation. */
+    void checkCanActivate() throws IgniteCheckedException;
+
+    /** Cancels local work before the node stops its cache and database managers. */
+    void onNodeStopping();
+
+    /** @return Whether startup is preparing a defragmentation maintenance task. */
+    boolean maintenanceScheduled();
+
+    /**
+     * @param dbMgr Bootstrapped storage manager.
+     * @throws IgniteCheckedException If the maintenance workflow cannot be prepared.
+     */
+    void registerMaintenanceWorkflow(GridCacheDatabaseSharedManager dbMgr) throws IgniteCheckedException;
+
+    /** @return Completion of the current maintenance worker, for tests observing the isolated workflow. */
+    IgniteInternalFuture<?> maintenanceCompletionFuture();
 
     /** Result of the scheduling. */
     public enum ScheduleResult {
@@ -134,6 +172,9 @@ public interface IgniteDefragmentation {
         /** */
         private final long totalElapsedTime;
 
+        /** Local operation state, if applicable. */
+        private final @Nullable String localState;
+
         /** */
         public DefragmentationStatus(
                 Map<String, CompletedDefragmentationInfo> completedCaches,
@@ -145,6 +186,22 @@ public interface IgniteDefragmentation {
                 long startTs,
                 long totalElapsedTime
         ) {
+            this(completedCaches, inProgressCaches, awaitingCaches, skippedCaches, totalPartitions,
+                processedPartitions, startTs, totalElapsedTime, null);
+        }
+
+        DefragmentationStatus(
+                Map<String, CompletedDefragmentationInfo> completedCaches,
+                Map<String, InProgressDefragmentationInfo> inProgressCaches,
+                Set<String> awaitingCaches,
+                Set<String> skippedCaches,
+                int totalPartitions,
+                int processedPartitions,
+                long startTs,
+                long totalElapsedTime,
+                @Nullable String localState
+        ) {
+            this.localState = localState;
             this.completedCaches = completedCaches;
             this.inProgressCaches = inProgressCaches;
             this.awaitingCaches = awaitingCaches;
@@ -158,6 +215,9 @@ public interface IgniteDefragmentation {
         /** {@inheritDoc} */
         @Override public String toString() {
             StringBuilder sb = new StringBuilder();
+
+            if (localState != null)
+                sb.append(localState).append('\n');
 
             if (!completedCaches.isEmpty()) {
                 sb.append("Defragmentation is completed for cache groups:\n");

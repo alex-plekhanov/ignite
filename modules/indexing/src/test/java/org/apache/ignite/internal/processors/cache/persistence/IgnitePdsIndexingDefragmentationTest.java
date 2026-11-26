@@ -102,6 +102,14 @@ public class IgnitePdsIndexingDefragmentationTest extends IgnitePdsDefragmentati
         IndexProcessor.idxRebuildCls = null;
     }
 
+    /** {@inheritDoc} */
+    @Test
+    @Override public void testDefragmentationInInactiveCluster() throws Exception {
+        super.testDefragmentationInInactiveCluster();
+
+        validateIndexes(grid(0));
+    }
+
     /**
      * Fill cache, remove half of the entries, defragmentate PDS and check index.
      *

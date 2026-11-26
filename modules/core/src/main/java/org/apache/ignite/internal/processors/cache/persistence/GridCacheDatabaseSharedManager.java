@@ -112,8 +112,8 @@ import org.apache.ignite.internal.processors.cache.persistence.checkpoint.Checkp
 import org.apache.ignite.internal.processors.cache.persistence.checkpoint.LightweightCheckpointManager;
 import org.apache.ignite.internal.processors.cache.persistence.checkpoint.ReservationReason;
 import org.apache.ignite.internal.processors.cache.persistence.defragmentation.CachePartitionDefragmentationManager;
+import org.apache.ignite.internal.processors.cache.persistence.defragmentation.DefragmentationDataRegions;
 import org.apache.ignite.internal.processors.cache.persistence.defragmentation.DefragmentationPageReadWriteManager;
-import org.apache.ignite.internal.processors.cache.persistence.defragmentation.maintenance.DefragmentationWorkflowCallback;
 import org.apache.ignite.internal.processors.cache.persistence.file.FileIO;
 import org.apache.ignite.internal.processors.cache.persistence.file.FileIOFactory;
 import org.apache.ignite.internal.processors.cache.persistence.file.FilePageStore;
@@ -167,7 +167,6 @@ import static java.util.Collections.emptyList;
 import static java.util.function.Function.identity;
 import static java.util.stream.Collectors.toList;
 import static java.util.stream.Collectors.toSet;
-import static org.apache.ignite.IgniteSystemProperties.IGNITE_DEFRAGMENTATION_REGION_SIZE_PERCENTAGE;
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_PDS_WAL_REBALANCE_THRESHOLD;
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_PREFER_WAL_REBALANCE;
 import static org.apache.ignite.IgniteSystemProperties.getBoolean;
@@ -185,11 +184,10 @@ import static org.apache.ignite.internal.processors.cache.distributed.dht.topolo
 import static org.apache.ignite.internal.processors.cache.persistence.CheckpointState.FINISHED;
 import static org.apache.ignite.internal.processors.cache.persistence.CheckpointState.LOCK_RELEASED;
 import static org.apache.ignite.internal.processors.cache.persistence.checkpoint.CheckpointReadWriteLock.CHECKPOINT_LOCK_HOLD_COUNT;
-import static org.apache.ignite.internal.processors.cache.persistence.defragmentation.CachePartitionDefragmentationManager.DEFRAGMENTATION_MNTC_TASK_NAME;
-import static org.apache.ignite.internal.processors.cache.persistence.defragmentation.maintenance.DefragmentationParameters.fromStore;
 import static org.apache.ignite.internal.processors.cache.persistence.file.FilePageStoreManager.CORRUPTED_DATA_FILES_MNTC_TASK_NAME;
 import static org.apache.ignite.internal.processors.cache.persistence.filename.NodeFileTree.partitionFileName;
-import static org.apache.ignite.internal.util.IgniteUtils.GB;
+import static org.apache.ignite.internal.processors.cache.persistence.defragmentation.DefragmentationDataRegions.MAPPING_REGION_NAME;
+import static org.apache.ignite.internal.processors.cache.persistence.defragmentation.DefragmentationDataRegions.PART_REGION_NAME;
 import static org.apache.ignite.internal.util.IgniteUtils.checkpointBufferSize;
 
 /**
@@ -218,12 +216,6 @@ public class GridCacheDatabaseSharedManager extends IgniteCacheDatabaseSharedMan
     /** Description of the system view for a {@link MetaStorage}. */
     public static final String METASTORE_VIEW_DESC = "Local metastorage data";
 
-    /** */
-    public static final String DEFRAGMENTATION_PART_REGION_NAME = "defragPartitionsDataRegion";
-
-    /** */
-    public static final String DEFRAGMENTATION_MAPPING_REGION_NAME = "defragMappingDataRegion";
-
     /**
      * Threshold to calculate limit for pages list on-heap caches.
      * <p>
@@ -243,9 +235,6 @@ public class GridCacheDatabaseSharedManager extends IgniteCacheDatabaseSharedMan
      */
     public static final int DFLT_PDS_WAL_REBALANCE_THRESHOLD = 500;
 
-    /** @see IgniteSystemProperties#IGNITE_DEFRAGMENTATION_REGION_SIZE_PERCENTAGE */
-    public static final int DFLT_DEFRAGMENTATION_REGION_SIZE_PERCENTAGE = 60;
-
     /**
      * Threshold value to use history or full rebalance for local partition.
      * Master value contained in {@link #historicalRebalanceThreshold}.
@@ -262,10 +251,6 @@ public class GridCacheDatabaseSharedManager extends IgniteCacheDatabaseSharedMan
     /** Value of property for throttling policy override. */
     private final String throttlingPolicyOverride = IgniteSystemProperties.getString(
         IgniteSystemProperties.IGNITE_OVERRIDE_WRITE_THROTTLING_ENABLED);
-
-    /** Defragmentation regions size percentage of configured ones. */
-    private final int defragmentationRegionSizePercentageOfConfiguredSize =
-        getInteger(IGNITE_DEFRAGMENTATION_REGION_SIZE_PERCENTAGE, DFLT_DEFRAGMENTATION_REGION_SIZE_PERCENTAGE);
 
     /** WAL marker prefix for meta store. */
     private static final String WAL_KEY_PREFIX = "grp-wal-";
@@ -348,9 +333,6 @@ public class GridCacheDatabaseSharedManager extends IgniteCacheDatabaseSharedMan
 
     /** Page list cache limits per data region. */
     private final Map<String, AtomicLong> pageListCacheLimits = new ConcurrentHashMap<>();
-
-    /** */
-    private CachePartitionDefragmentationManager defrgMgr;
 
     /** Data regions which should be checkpointed. */
     protected final Set<DataRegion> checkpointedDataRegions = new GridConcurrentHashSet<>();
@@ -472,7 +454,15 @@ public class GridCacheDatabaseSharedManager extends IgniteCacheDatabaseSharedMan
 
     /** {@inheritDoc} */
     @Override protected void initDataRegions0(DataStorageConfiguration memCfg) throws IgniteCheckedException {
-        super.initDataRegions0(memCfg);
+        initDataRegions0(memCfg, cctx.kernalContext().defragmentation().maintenanceScheduled());
+    }
+
+    /** Initializes the selected layout, then adds the metastorage region. */
+    private void initDataRegions0(DataStorageConfiguration memCfg, boolean defragmentation) throws IgniteCheckedException {
+        if (defragmentation)
+            initDefragmentationDataRegions(memCfg);
+        else
+            super.initDataRegions0(memCfg);
 
         addDataRegion(memCfg, createMetastoreDataRegionConfig(memCfg), false);
 
@@ -494,32 +484,6 @@ public class GridCacheDatabaseSharedManager extends IgniteCacheDatabaseSharedMan
         cfg.setName(METASTORE_DATA_REGION_NAME);
         cfg.setInitialSize(storageCfg.getSystemDataRegionConfiguration().getInitialSize());
         cfg.setMaxSize(storageCfg.getSystemDataRegionConfiguration().getMaxSize());
-        cfg.setPersistenceEnabled(true);
-        cfg.setLazyMemoryAllocation(false);
-
-        return cfg;
-    }
-
-    /** */
-    private DataRegionConfiguration createDefragmentationDataRegionConfig(long regionSize) {
-        DataRegionConfiguration cfg = new DataRegionConfiguration();
-
-        cfg.setName(DEFRAGMENTATION_PART_REGION_NAME);
-        cfg.setInitialSize(regionSize);
-        cfg.setMaxSize(regionSize);
-        cfg.setPersistenceEnabled(true);
-        cfg.setLazyMemoryAllocation(false);
-
-        return cfg;
-    }
-
-    /** */
-    private DataRegionConfiguration createDefragmentationMappingRegionConfig(long regionSize) {
-        DataRegionConfiguration cfg = new DataRegionConfiguration();
-
-        cfg.setName(DEFRAGMENTATION_MAPPING_REGION_NAME);
-        cfg.setInitialSize(regionSize);
-        cfg.setMaxSize(regionSize);
         cfg.setPersistenceEnabled(true);
         cfg.setLazyMemoryAllocation(false);
 
@@ -592,77 +556,19 @@ public class GridCacheDatabaseSharedManager extends IgniteCacheDatabaseSharedMan
         }
     }
 
-    /** {@inheritDoc} */
-    @Override protected void initDataRegions(DataStorageConfiguration memCfg) throws IgniteCheckedException {
-        if (isDefragmentationScheduled() && !dataRegionsInitialized) {
-            //Region size configuration will be changed for defragmentation needs.
-            memCfg = configureDataRegionForDefragmentation(memCfg);
-        }
-
-        super.initDataRegions(memCfg);
-    }
-
     /**
-     * Configure data regions:
-     * <p> Size of configured cache data regions will be decreased in order of freeing space for</p>
-     * <p>defragmentation needs. * New defragmentation regions will be created which size would be based on freed space
-     * from previous step.</p>
+     * Reserves part of the configured data region memory for the two defragmentation regions.
      *
-     * @param memCfg Data storage configuration with data region configurations.
-     * @return New data storage configuration which contains data regions with changed size.
-     * @throws IgniteCheckedException If fail.
+     * @param memCfg Database configuration.
+     * @throws IgniteCheckedException If initialization fails.
      */
-    private DataStorageConfiguration configureDataRegionForDefragmentation(
-        DataStorageConfiguration memCfg
-    ) throws IgniteCheckedException {
-        List<DataRegionConfiguration> regionConfs = new ArrayList<>();
-
-        DataStorageConfiguration dataConf = memCfg; //not do the changes in-place it's better to make the copy of memCfg.
-
-        regionConfs.add(dataConf.getDefaultDataRegionConfiguration());
-
-        if (dataConf.getDataRegionConfigurations() != null)
-            regionConfs.addAll(Arrays.asList(dataConf.getDataRegionConfigurations()));
-
-        long totalDefrRegionSize = 0;
-        long totalRegionsSize = 0;
-
-        for (DataRegionConfiguration regionCfg : regionConfs) {
-            totalDefrRegionSize = Math.max(
-                totalDefrRegionSize,
-                (long)(regionCfg.getMaxSize() * 0.01 * defragmentationRegionSizePercentageOfConfiguredSize)
-            );
-
-            totalRegionsSize += regionCfg.getMaxSize();
-        }
-
-        double shrinkPercentage = 1d * (totalRegionsSize - totalDefrRegionSize) / totalRegionsSize;
-
-        for (DataRegionConfiguration region : regionConfs) {
-            long newSize = (long)(region.getMaxSize() * shrinkPercentage);
-            long newInitSize = Math.min(region.getInitialSize(), newSize);
-
-            if (log.isInfoEnabled()) {
-                log.info("Region size was reassigned by defragmentation reason: " +
-                    "region = '" + region.getName() + "', " +
-                    "oldInitialSize = '" + region.getInitialSize() + "', " +
-                    "newInitialSize = '" + newInitSize + "', " +
-                    "oldMaxSize = '" + region.getMaxSize() + "', " +
-                    "newMaxSize = '" + newSize
-                );
-            }
-
-            region.setMaxSize(newSize);
-            region.setInitialSize(newInitSize);
-            region.setCheckpointPageBufferSize(0);
-        }
-
-        long mappingRegionSize = Math.min(GB, (long)(totalDefrRegionSize * 0.1));
+    private void initDefragmentationDataRegions(DataStorageConfiguration memCfg) throws IgniteCheckedException {
+        DefragmentationDataRegions regions = new DefragmentationDataRegions(memCfg, log);
 
         checkpointedDataRegions.remove(
             addDataRegion(
                 memCfg,
-                createDefragmentationDataRegionConfig(totalDefrRegionSize - mappingRegionSize),
+                regions.partitions,
                 true,
                 new DefragmentationPageReadWriteManager(cctx.kernalContext(), "defrgPartitionsStore")
             )
@@ -671,20 +577,13 @@ public class GridCacheDatabaseSharedManager extends IgniteCacheDatabaseSharedMan
         checkpointedDataRegions.remove(
             addDataRegion(
                 memCfg,
-                createDefragmentationMappingRegionConfig(mappingRegionSize),
+                regions.mappings,
                 true,
                 new DefragmentationPageReadWriteManager(cctx.kernalContext(), "defrgLinkMappingStore")
             )
         );
 
-        return dataConf;
-    }
-
-    /**
-     * @return {@code true} if maintenance mode is on and defragmentation task exists.
-     */
-    private boolean isDefragmentationScheduled() {
-        return cctx.kernalContext().maintenanceRegistry().activeMaintenanceTask(DEFRAGMENTATION_MNTC_TASK_NAME) != null;
+        super.initDataRegions0(memCfg, regions.defaultRegion, regions.namedRegions);
     }
 
     /** */
@@ -783,16 +682,21 @@ public class GridCacheDatabaseSharedManager extends IgniteCacheDatabaseSharedMan
         fileLockHolder.close();
     }
 
-    /** */
-    private void prepareCacheDefragmentation(List<String> cacheNames) throws IgniteCheckedException {
+    /**
+     * @param cacheNames Caches to defragment.
+     * @return Worker using the prepared regions and its own checkpointer.
+     * @throws IgniteCheckedException If the worker cannot be created.
+     */
+    public CachePartitionDefragmentationManager createDefragmentationWorker(List<String> cacheNames)
+        throws IgniteCheckedException {
         GridKernalContext kernalCtx = cctx.kernalContext();
         DataStorageConfiguration dsCfg = kernalCtx.config().getDataStorageConfiguration();
 
         assert CU.isPersistenceEnabled(dsCfg);
 
         List<DataRegion> regions = Arrays.asList(
-            dataRegion(DEFRAGMENTATION_MAPPING_REGION_NAME),
-            dataRegion(DEFRAGMENTATION_PART_REGION_NAME)
+            dataRegion(MAPPING_REGION_NAME),
+            dataRegion(PART_REGION_NAME)
         );
 
         LightweightCheckpointManager lightCheckpointMgr = new LightweightCheckpointManager(
@@ -810,23 +714,106 @@ public class GridCacheDatabaseSharedManager extends IgniteCacheDatabaseSharedMan
             kernalCtx.cache()
         );
 
-        lightCheckpointMgr.start();
-
-        defrgMgr = new CachePartitionDefragmentationManager(
+        CachePartitionDefragmentationManager mgr = new CachePartitionDefragmentationManager(
             cacheNames,
             cctx,
-            this,
-            (FilePageStoreManager)cctx.pageStore(),
-            checkpointManager,
+            storeMgr,
+            regions.get(1),
+            regions.get(0),
             lightCheckpointMgr,
             persistenceCfg.getPageSize(),
             persistenceCfg.getDefragmentationThreadPoolSize()
         );
+
+        for (DataRegion region : regions) {
+            DefragmentationPageReadWriteManager pageMgr =
+                (DefragmentationPageReadWriteManager)((PageMemoryEx)region.pageMemory()).pageManager();
+
+            pageMgr.checkpointProgress(mgr::checkpointProgress);
+        }
+
+        return mgr;
     }
 
-    /** */
-    public CachePartitionDefragmentationManager defragmentationManager() {
-        return defrgMgr;
+    /**
+     * Opens regions and recovery caches without replaying user WAL.
+     *
+     * @param cacheNames Caches to defragment.
+     * @throws IgniteCheckedException If the source regions or stores cannot be opened.
+     */
+    public void openDefragmentationStorage(List<String> cacheNames) throws IgniteCheckedException {
+        // A node that joined while inactive can still have cache contexts created during startup.
+        closeDefragmentationStorage();
+
+        checkpointManager.init();
+
+        initDataRegions(persistenceCfg, cfg -> initDataRegions0(cfg, true));
+        startDataRegions(persistenceCfg);
+
+        cctx.cache().startCachesForDefragmentation(cacheNames);
+    }
+
+    /**
+     * Makes source pages durable before maintenance defragmentation and stops the normal checkpointer.
+     *
+     * @throws IgniteCheckedException If the source checkpoint fails.
+     */
+    public void prepareMaintenanceDefragmentation() throws IgniteCheckedException {
+        resumeWalLogging();
+        onStateRestored(null);
+
+        checkpointManager.forceCheckpoint("beforeDefragmentation", null).futureFor(FINISHED).get();
+
+        Checkpointer checkpointer = checkpointManager.getCheckpointer();
+
+        if (checkpointer != null && !checkpointer.isDone())
+            checkpointer.shutdownNow();
+
+        preserveWalTailPointer();
+
+        cctx.wal().onDeActivate(cctx.kernalContext());
+    }
+
+    /** Invalidates the local readiness check after an incomplete storage cleanup. */
+    public void invalidateCleanDeactivation() {
+        cleanlyDeactivated = false;
+    }
+
+    /**
+     * Closes local recovery caches, stores and regions without checkpointing the source regions.
+     *
+     * @throws IgniteCheckedException If a store could not be closed.
+     */
+    public void closeDefragmentationStorage() throws IgniteCheckedException {
+        try {
+            cctx.cache().stopCachesForDefragmentation();
+        }
+        finally {
+            try {
+                checkpointManager.stop(true);
+
+                if (metaStorage != null) {
+                    metaStorage.close();
+                    metaStorage = null;
+                }
+
+                storeMgr.closePageStores();
+            }
+            finally {
+                stopDataRegions(true);
+                checkpointManager.unblockCheckpointLock();
+            }
+        }
+    }
+
+    /** {@inheritDoc} */
+    @Override protected void stopDataRegions(boolean shutdown) {
+        try {
+            super.stopDataRegions(shutdown);
+        }
+        finally {
+            checkpointedDataRegions.clear();
+        }
     }
 
     /** {@inheritDoc} */
@@ -866,19 +853,7 @@ public class GridCacheDatabaseSharedManager extends IgniteCacheDatabaseSharedMan
 
                 notifyMetastorageReadyForRead();
 
-                cctx.kernalContext().maintenanceRegistry().registerWorkflowCallbackIfTaskExists(
-                    DEFRAGMENTATION_MNTC_TASK_NAME,
-                    task -> {
-                        prepareCacheDefragmentation(fromStore(task).cacheNames());
-
-                        return new DefragmentationWorkflowCallback(
-                            cctx.igniteInstanceName(),
-                            cctx.kernalContext()::log,
-                            defrgMgr,
-                            cctx.kernalContext().failure()
-                        );
-                    }
-                );
+                cctx.kernalContext().defragmentation().registerMaintenanceWorkflow(this);
             }
             finally {
                 if (metaStorage != null)
@@ -927,8 +902,6 @@ public class GridCacheDatabaseSharedManager extends IgniteCacheDatabaseSharedMan
         onKernalStop0(false);
 
         super.onDeActivate(kctx);
-
-        checkpointedDataRegions.clear();
 
         /* Must be here, because after deactivate we can invoke activate and file lock must be already configured */
         checkpointManager.unblockCheckpointLock();
@@ -1173,9 +1146,6 @@ public class GridCacheDatabaseSharedManager extends IgniteCacheDatabaseSharedMan
 
     /** {@inheritDoc} */
     @Override protected void onKernalStop0(boolean cancel) {
-        if (defrgMgr != null)
-            defrgMgr.cancel();
-
         if (checkpointManager != null)
             checkpointManager.stop(cancel);
 
@@ -1249,9 +1219,16 @@ public class GridCacheDatabaseSharedManager extends IgniteCacheDatabaseSharedMan
             chpBufSize = cacheSize;
         }
 
-        // TODO IGNITE-20138 : Should be actual checkpoint lock checker, related to the checkpointer for this data
-        // region. Like LightweightCheckpointManager#checkpointer for the defragmentation.
         CheckpointLockStateChecker chpLockChecker = this;
+
+        IgniteOutClosure<CheckpointProgress> checkpointProgress = () -> {
+            if (pageMgr instanceof DefragmentationPageReadWriteManager)
+                return ((DefragmentationPageReadWriteManager)pageMgr).checkpointProgress();
+
+            Checkpointer checkpointer = getCheckpointer();
+
+            return checkpointer == null ? null : checkpointer.currentProgress();
+        };
 
         PageMemoryImpl pageMem = new PageMemoryImpl(
             wrapMetricsPersistentMemoryProvider(memProvider, regMetrics),
@@ -1270,16 +1247,17 @@ public class GridCacheDatabaseSharedManager extends IgniteCacheDatabaseSharedMan
                 // Write page to disk.
                 pageMgr.write(fullId.groupId(), fullId.pageId(), pageBuf, tag, true);
 
-                // TODO IGNITE-20138 : Should be actual checkpointer, related to this data rageion. Like
-                // LightweightCheckpointManager#checkpointer for the defragmentation.
-                getCheckpointer().currentProgress().updateEvictedPages(1);
+                CheckpointProgress progress = checkpointProgress.apply();
+
+                if (progress != null)
+                    progress.updateEvictedPages(1);
             },
             trackable,
             chpLockChecker,
             regMetrics,
             regCfg,
             resolveThrottlingPolicy(),
-            () -> getCheckpointer().currentProgress()
+            checkpointProgress
         );
 
         regMetrics.pageMemory(pageMem);
@@ -1469,7 +1447,7 @@ public class GridCacheDatabaseSharedManager extends IgniteCacheDatabaseSharedMan
 
     /** {@inheritDoc} */
     @Override public void rebuildIndexesIfNeeded(GridDhtPartitionsExchangeFuture exchangeFut) {
-        if (defrgMgr != null)
+        if (cctx.kernalContext().defragmentation().inProgress())
             return;
 
         Collection<GridCacheContext> rejected = rebuildIndexes(

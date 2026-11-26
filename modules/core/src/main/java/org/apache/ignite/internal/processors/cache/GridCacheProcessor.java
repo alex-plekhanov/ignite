@@ -806,6 +806,9 @@ public class GridCacheProcessor extends GridProcessorAdapter {
     @Override public void onKernalStop(boolean cancel) {
         cacheStartedLatch.countDown();
 
+        if (sharedCtx.database() instanceof GridCacheDatabaseSharedManager)
+            ctx.defragmentation().onNodeStopping();
+
         GridCachePartitionExchangeManager<Object, Object> exch = context().exchange();
 
         // Stop exchange manager first so that we call onKernalStop on all caches.
@@ -2047,6 +2050,44 @@ public class GridCacheProcessor extends GridProcessorAdapter {
 
                 stopCacheSafely(cacheCtx);
             }
+        }
+    }
+
+    /**
+     * Opens local persistent user caches in recovery mode and reads partition states from their page stores.
+     *
+     * @param cacheNames Caches to defragment. An empty list selects every local persistent user cache.
+     * @throws IgniteCheckedException If the cache or partition state cannot be opened.
+     */
+    public void startCachesForDefragmentation(List<String> cacheNames) throws IgniteCheckedException {
+        Collection<DynamicCacheDescriptor> persistentCaches = persistentCaches();
+
+        Set<Integer> selectedGroups = persistentCaches.stream()
+            .filter(desc -> desc.cacheType().userCache())
+            .filter(desc -> cacheNames.isEmpty() || cacheNames.contains(desc.cacheName()))
+            .map(desc -> desc.groupDescriptor().groupId())
+            .collect(toSet());
+
+        for (DynamicCacheDescriptor desc : persistentCaches) {
+            if (selectedGroups.contains(desc.groupDescriptor().groupId())
+                && isLocalAffinity(desc.cacheConfiguration()))
+                startCacheInRecoveryMode(desc);
+        }
+
+        for (CacheGroupContext grp : cacheGroups())
+            grp.offheap().restorePartitionStates();
+    }
+
+    /** Stops local recovery caches before closing their page stores. */
+    public void stopCachesForDefragmentation() {
+        for (GridCacheAdapter<?, ?> cache : caches.values()) {
+            if (cache.context().isRecoveryMode())
+                stopCacheSafely(cache.context());
+        }
+
+        for (CacheGroupContext grp : cacheGrps.values()) {
+            if (grp.isRecoveryMode())
+                stopCacheGroup(grp.groupId(), false);
         }
     }
 

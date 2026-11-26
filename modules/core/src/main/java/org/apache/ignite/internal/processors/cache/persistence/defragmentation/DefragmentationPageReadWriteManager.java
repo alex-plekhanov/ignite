@@ -18,16 +18,32 @@
 package org.apache.ignite.internal.processors.cache.persistence.defragmentation;
 
 import org.apache.ignite.internal.GridKernalContext;
+import org.apache.ignite.internal.processors.cache.persistence.checkpoint.CheckpointProgress;
 import org.apache.ignite.internal.processors.cache.persistence.pagemem.PageReadWriteManagerImpl;
+import org.apache.ignite.lang.IgniteOutClosure;
+import org.jetbrains.annotations.Nullable;
 
 /** */
 public class DefragmentationPageReadWriteManager extends PageReadWriteManagerImpl {
+    /** Progress supplied by the checkpointer that owns these stores. */
+    private volatile IgniteOutClosure<CheckpointProgress> checkpointProgress = () -> null;
+
     /**
      * @param ctx Kernal context.
      * @param name name.
      */
     public DefragmentationPageReadWriteManager(GridKernalContext ctx, String name) {
         super(ctx, new PageStoreMap(), name);
+    }
+
+    /** @param checkpointProgress Progress of the assigned checkpointer. */
+    public void checkpointProgress(IgniteOutClosure<CheckpointProgress> checkpointProgress) {
+        this.checkpointProgress = checkpointProgress;
+    }
+
+    /** @return Checkpoint progress if checkpointing has started. */
+    public @Nullable CheckpointProgress checkpointProgress() {
+        return checkpointProgress.apply();
     }
 
     /** */

@@ -17,18 +17,21 @@
 
 package org.apache.ignite.internal.processors.cache.persistence.defragmentation.maintenance;
 
-import java.util.function.Function;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteException;
 import org.apache.ignite.IgniteLogger;
 import org.apache.ignite.failure.FailureContext;
 import org.apache.ignite.failure.FailureType;
+import org.apache.ignite.internal.GridKernalContext;
+import org.apache.ignite.internal.processors.cache.persistence.GridCacheDatabaseSharedManager;
 import org.apache.ignite.internal.processors.cache.persistence.defragmentation.CachePartitionDefragmentationManager;
-import org.apache.ignite.internal.processors.failure.FailureProcessor;
+import org.apache.ignite.internal.processors.cache.persistence.defragmentation.DefragmentationFileUtils;
 import org.apache.ignite.maintenance.MaintenanceAction;
 import org.apache.ignite.thread.IgniteThread;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+
+import static org.apache.ignite.internal.processors.cache.persistence.defragmentation.maintenance.DefragmentationParameters.DEFRAGMENTATION_MNTC_TASK_NAME;
 
 /**
  * Action which allows to start the defragmentation process.
@@ -40,50 +43,55 @@ class ExecuteDefragmentationAction implements MaintenanceAction<Boolean> {
     /** Defragmentation manager. */
     private final CachePartitionDefragmentationManager defrgMgr;
 
-    /** Failure processor. */
-    private final FailureProcessor failureProc;
+    /** Node context. */
+    private final GridKernalContext ctx;
 
-    /** */
-    private final String igniteInstanceName;
+    /** Source storage. */
+    private final GridCacheDatabaseSharedManager dbMgr;
 
     /**
-     * @param igniteInstanceName Ignite instance name.
-     * @param logFunction Logger provider.
-     * @param defrgMgr Defragmentation manager.
-     * @param failureProc Failure processor.
+     * @param ctx Node context.
+     * @param dbMgr Source storage.
+     * @param defrgMgr Worker for this maintenance operation.
      */
     public ExecuteDefragmentationAction(
-        String igniteInstanceName,
-        Function<Class<?>, IgniteLogger> logFunction,
-        CachePartitionDefragmentationManager defrgMgr,
-        FailureProcessor failureProc
+        GridKernalContext ctx,
+        GridCacheDatabaseSharedManager dbMgr,
+        CachePartitionDefragmentationManager defrgMgr
     ) {
-        this.igniteInstanceName = igniteInstanceName;
-        this.log = logFunction.apply(ExecuteDefragmentationAction.class);
+        this.ctx = ctx;
+        this.dbMgr = dbMgr;
         this.defrgMgr = defrgMgr;
-        this.failureProc = failureProc;
+        log = ctx.log(getClass());
     }
 
     /** {@inheritDoc} */
     @Override public Boolean execute() {
         try {
-            defrgMgr.beforeDefragmentation();
+            dbMgr.prepareMaintenanceDefragmentation();
         }
         catch (IgniteCheckedException | IgniteException e) {
             log.error("Checkpoint before defragmentation failed", e);
 
+            defrgMgr.failPreparation(e);
+
             return false;
         }
 
-        Thread defrgThread = new IgniteThread(igniteInstanceName, "defragmentation-thread", () -> {
+        Thread defrgThread = new IgniteThread(ctx.igniteInstanceName(), "defragmentation-thread", () -> {
             try {
-                defrgMgr.executeDefragmentation();
+                defrgMgr.executeDefragmentation(cancelledGroup -> {
+                    if (cancelledGroup != null)
+                        DefragmentationFileUtils.deleteLeftovers(cancelledGroup);
+
+                    ctx.maintenanceRegistry().unregisterMaintenanceTask(DEFRAGMENTATION_MNTC_TASK_NAME);
+                });
             }
             catch (Throwable e) {
                 log.error("Defragmentation failed", e);
 
                 // TODO Check other options.
-                failureProc.process(new FailureContext(FailureType.CRITICAL_ERROR, e));
+                ctx.failure().process(new FailureContext(FailureType.CRITICAL_ERROR, e));
             }
         });
 

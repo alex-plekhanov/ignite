@@ -81,6 +81,7 @@ import org.apache.ignite.internal.processors.cluster.IgniteChangeGlobalStateSupp
 import org.apache.ignite.internal.systemview.PagesListViewWalker;
 import org.apache.ignite.internal.systemview.PagesTimestampHistogramViewWalker;
 import org.apache.ignite.internal.util.TimeBag;
+import org.apache.ignite.internal.util.lang.IgniteThrowableConsumer;
 import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.internal.CU;
 import org.apache.ignite.internal.util.typedef.internal.LT;
@@ -297,10 +298,22 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
      * @throws IgniteCheckedException If failed to initialize swap path.
      */
     protected void initDataRegions(DataStorageConfiguration memCfg) throws IgniteCheckedException {
+        initDataRegions(memCfg, this::initDataRegions0);
+    }
+
+    /**
+     * @param memCfg Database configuration.
+     * @param initializer Initializes the region layout for this activation or local operation.
+     * @throws IgniteCheckedException If initialization fails.
+     */
+    protected void initDataRegions(
+        DataStorageConfiguration memCfg,
+        IgniteThrowableConsumer<DataStorageConfiguration> initializer
+    ) throws IgniteCheckedException {
         if (dataRegionsInitialized)
             return;
 
-        initDataRegions0(memCfg);
+        initializer.accept(memCfg);
 
         dataRegionsInitialized = true;
 
@@ -312,8 +325,20 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
      * @throws IgniteCheckedException If failed to initialize swap path.
      */
     protected void initDataRegions0(DataStorageConfiguration memCfg) throws IgniteCheckedException {
-        DataRegionConfiguration[] dataRegionCfgs = memCfg.getDataRegionConfigurations();
+        initDataRegions0(memCfg, memCfg.getDefaultDataRegionConfiguration(), memCfg.getDataRegionConfigurations());
+    }
 
+    /**
+     * @param memCfg Database configuration.
+     * @param dfltRegionCfg Default region configuration.
+     * @param dataRegionCfgs Named region configurations.
+     * @throws IgniteCheckedException If failed to initialize data regions.
+     */
+    protected void initDataRegions0(
+        DataStorageConfiguration memCfg,
+        DataRegionConfiguration dfltRegionCfg,
+        DataRegionConfiguration[] dataRegionCfgs
+    ) throws IgniteCheckedException {
         boolean persistenceEnabled = CU.isPersistenceEnabled(memCfg);
 
         if (dataRegionCfgs != null) {
@@ -321,11 +346,7 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
                 addDataRegion(memCfg, dataRegionCfg, dataRegionCfg.isPersistenceEnabled());
         }
 
-        addDataRegion(
-            memCfg,
-            memCfg.getDefaultDataRegionConfiguration(),
-            memCfg.getDefaultDataRegionConfiguration().isPersistenceEnabled()
-        );
+        addDataRegion(memCfg, dfltRegionCfg, dfltRegionCfg.isPersistenceEnabled());
 
         addDataRegion(
             memCfg,
@@ -908,7 +929,7 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
 
     /** {@inheritDoc} */
     @Override protected void stop0(boolean cancel) {
-        onDeActivate(true);
+        stopDataRegions(true);
     }
 
     /** {@inheritDoc} */
@@ -1495,7 +1516,7 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
      * @param cfg Regions configuration.
      * @throws IgniteCheckedException If fails.
      */
-    private void startDataRegions(DataStorageConfiguration cfg) throws IgniteCheckedException {
+    protected void startDataRegions(DataStorageConfiguration cfg) throws IgniteCheckedException {
         if (dataRegionsStarted)
             return;
 
@@ -1514,13 +1535,13 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
 
     /** {@inheritDoc} */
     @Override public void onDeActivate(GridKernalContext kctx) {
-        onDeActivate(!reuseMemory);
+        stopDataRegions(!reuseMemory);
     }
 
     /**
      * @param shutdown {@code True} to force memory regions shutdown.
      */
-    private void onDeActivate(boolean shutdown) {
+    protected void stopDataRegions(boolean shutdown) {
         if (freeListMap != null)
             freeListMap.values().forEach(DataStructure::close);
 
@@ -1535,10 +1556,16 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
             region.metrics().remove();
         }
 
-        dataRegionMap.clear();
+        if (shutdown) {
+            memProviderMap.forEach((name, provider) -> {
+                if (!dataRegionMap.containsKey(name))
+                    provider.shutdown(true);
+            });
 
-        if (shutdown && memProviderMap != null)
             memProviderMap.clear();
+        }
+
+        dataRegionMap.clear();
 
         dataRegionsInitialized = false;
 

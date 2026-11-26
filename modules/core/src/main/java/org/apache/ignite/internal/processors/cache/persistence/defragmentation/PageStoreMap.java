@@ -22,6 +22,7 @@ import java.util.Collection;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.internal.pagemem.store.PageStore;
 import org.apache.ignite.internal.pagemem.store.PageStoreCollection;
+import org.apache.ignite.internal.processors.cache.persistence.StorageException;
 import org.apache.ignite.internal.util.collection.IntMap;
 import org.apache.ignite.internal.util.collection.IntRWHashMap;
 import org.apache.ignite.internal.util.typedef.internal.S;
@@ -48,20 +49,63 @@ class PageStoreMap implements PageStoreCollection {
         pageStoresMap.put(partId, pageStore);
     }
 
-    /** */
-    public void removePageStore(
-        int grpId,
-        int partId
-    ) {
-        IntMap<PageStore> pageStoresMap = grpPageStoresMap.get(grpId);
+    /** Closes a page store before it is renamed. */
+    public void closePageStore(int grpId, int partId) throws StorageException {
+        IntMap<PageStore> pageStores = grpPageStoresMap.get(grpId);
+        PageStore store = pageStores == null ? null : pageStores.get(partId);
 
-        if (pageStoresMap != null)
-            pageStoresMap.remove(partId);
+        if (store != null) {
+            store.stop(false);
+
+            pageStores.remove(partId);
+        }
     }
 
-    /** */
-    public void clear(int grpId) {
+    /** Closes remaining stores for a group. */
+    public void closeGroup(int grpId) throws StorageException {
+        IntMap<PageStore> pageStores = grpPageStoresMap.get(grpId);
+
+        if (pageStores == null)
+            return;
+
+        StorageException failure = null;
+
+        for (int partId : pageStores.keys()) {
+            try {
+                closePageStore(grpId, partId);
+            }
+            catch (StorageException e) {
+                if (failure == null)
+                    failure = e;
+                else
+                    failure.addSuppressed(e);
+            }
+        }
+
+        if (failure != null)
+            throw failure;
+
         grpPageStoresMap.remove(grpId);
+    }
+
+    /** Closes stores still open after failure or cancellation. */
+    public void closeAll() throws StorageException {
+        StorageException failure = null;
+
+        for (int grpId : grpPageStoresMap.keys()) {
+            try {
+                closeGroup(grpId);
+            }
+            catch (StorageException e) {
+                if (failure == null)
+                    failure = e;
+                else
+                    failure.addSuppressed(e);
+            }
+        }
+
+        if (failure != null)
+            throw failure;
     }
 
     /** {@inheritDoc} */

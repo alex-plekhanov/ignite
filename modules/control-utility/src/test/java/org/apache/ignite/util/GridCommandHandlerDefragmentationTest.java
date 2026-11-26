@@ -34,7 +34,6 @@ import org.apache.ignite.configuration.DataStorageConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.IgniteInternalFuture;
-import org.apache.ignite.internal.processors.cache.persistence.GridCacheDatabaseSharedManager;
 import org.apache.ignite.internal.processors.cache.persistence.defragmentation.maintenance.DefragmentationParameters;
 import org.apache.ignite.internal.processors.cache.persistence.file.FileIOFactory;
 import org.apache.ignite.logger.java.JavaLogger;
@@ -421,9 +420,8 @@ public class GridCommandHandlerDefragmentationTest extends GridCommandHandlerClu
 
         fut.get();
 
-        ((GridCacheDatabaseSharedManager)grid(0).context().cache().context().database())
-            .defragmentationManager()
-            .completionFuture()
+        grid(0).context().defragmentation()
+            .maintenanceCompletionFuture()
             .get();
 
         testLog.clearListeners();

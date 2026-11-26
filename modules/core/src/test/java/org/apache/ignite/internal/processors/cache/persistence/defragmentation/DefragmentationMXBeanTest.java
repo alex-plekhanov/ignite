@@ -30,7 +30,6 @@ import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.IgniteKernal;
 import org.apache.ignite.internal.IgnitionEx;
-import org.apache.ignite.internal.processors.cache.persistence.GridCacheDatabaseSharedManager;
 import org.apache.ignite.internal.processors.cache.persistence.defragmentation.maintenance.DefragmentationParameters;
 import org.apache.ignite.internal.processors.cache.persistence.file.FileIOFactory;
 import org.apache.ignite.maintenance.MaintenanceTask;
@@ -295,9 +294,8 @@ public class DefragmentationMXBeanTest extends GridCommonAbstractTest {
 
         fut.get();
 
-        ((GridCacheDatabaseSharedManager)grid(0).context().cache().context().database())
-            .defragmentationManager()
-            .completionFuture()
+        grid(0).context().defragmentation()
+            .maintenanceCompletionFuture()
             .get();
 
         assertFalse(mxBean.inProgress());
