@@ -317,6 +317,12 @@ public class GridCacheDatabaseSharedManager extends IgniteCacheDatabaseSharedMan
     /** This is the earliest WAL pointer that was reserved during preloading. */
     private final AtomicReference<WALPointer> reservedForPreloading = new AtomicReference<>();
 
+    /** Local metastorage key recording a completed checkpoint after cache shutdown. */
+    private static final String CLEAN_DEACTIVATION_KEY = "persistence.cleanDeactivation";
+
+    /** Whether this node has confirmed a checkpoint after cache shutdown. */
+    private volatile boolean cleanlyDeactivated;
+
     /**
      * MetaStorage instance. Value {@code null} means storage not initialized yet.
      * Guarded by {@link GridCacheDatabaseSharedManager#checkpointReadLock()}
@@ -849,6 +855,9 @@ public class GridCacheDatabaseSharedManager extends IgniteCacheDatabaseSharedMan
 
                 applyLogicalUpdates(status, onlyMetastorageGroup(), onlyMetastorageAndEncryptionRecords(), true);
 
+                cleanlyDeactivated = !status.needRestoreMemory()
+                    && Boolean.TRUE.equals(metaStorage.read(CLEAN_DEACTIVATION_KEY));
+
                 fillWalDisabledGroups();
 
                 checkpointManager.initializeStorage();
@@ -923,6 +932,37 @@ public class GridCacheDatabaseSharedManager extends IgniteCacheDatabaseSharedMan
 
         /* Must be here, because after deactivate we can invoke activate and file lock must be already configured */
         checkpointManager.unblockCheckpointLock();
+    }
+
+    /**
+     * Records clean deactivation after a successful cache stop checkpoint.
+     * Failure to record the marker does not prevent deactivation.
+     */
+    public void recordCleanDeactivation() {
+        if (metaStorage == null)
+            return;
+
+        try {
+            checkpointReadLock();
+
+            try {
+                metaStorage.write(CLEAN_DEACTIVATION_KEY, Boolean.TRUE);
+                cleanlyDeactivated = true;
+            }
+            finally {
+                checkpointReadUnlock();
+            }
+        }
+        catch (IgniteCheckedException e) {
+            U.warn(log, "Failed to record clean deactivation.", e);
+        }
+    }
+
+    /**
+     * @return Whether this node confirmed a checkpoint during cache shutdown.
+     */
+    public boolean cleanlyDeactivated() {
+        return cleanlyDeactivated;
     }
 
     /** {@inheritDoc} */
@@ -1022,6 +1062,14 @@ public class GridCacheDatabaseSharedManager extends IgniteCacheDatabaseSharedMan
             // Recreate metastorage to refresh page memory state after deactivation.
             if (metaStorage == null)
                 metaStorage = createMetastorage(false);
+
+            if (Boolean.TRUE.equals(metaStorage.read(CLEAN_DEACTIVATION_KEY))) {
+                metaStorage.remove(CLEAN_DEACTIVATION_KEY);
+
+                cctx.wal().flush(null, true);
+            }
+
+            cleanlyDeactivated = false;
 
             notifyMetastorageReadyForReadWrite();
 
@@ -1811,14 +1859,16 @@ public class GridCacheDatabaseSharedManager extends IgniteCacheDatabaseSharedMan
     }
 
     /** {@inheritDoc} */
-    @Override public <R> void waitForCheckpoint(String reason, IgniteInClosure<? super IgniteInternalFuture<R>> lsnr)
+    @Override public <R> boolean waitForCheckpoint(String reason, IgniteInClosure<? super IgniteInternalFuture<R>> lsnr)
         throws IgniteCheckedException {
         CheckpointProgress progress = checkpointManager.forceCheckpoint(reason, lsnr);
 
         if (progress == null)
-            return;
+            return false;
 
         progress.futureFor(FINISHED).get();
+
+        return true;
     }
 
     /** {@inheritDoc} */

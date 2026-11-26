@@ -2595,6 +2595,8 @@ public class GridCacheProcessor extends GridProcessorAdapter {
         Set<Integer> grpIdToDestroy = grpsToStop.stream()
             .filter(IgniteBiTuple::get2).map(t2 -> t2.get1().groupId()).collect(toSet());
 
+        boolean checkpointCompleted = false;
+
         try {
             doInParallel(
                 parallelismLvl,
@@ -2638,7 +2640,7 @@ public class GridCacheProcessor extends GridProcessorAdapter {
             grpsToStop.forEach(g -> g.get1().prepareToStop());
 
             if (!exchActions.cacheStopRequests().isEmpty())
-                removeOffheapListenerAfterCheckpoint(grpsToStop);
+                checkpointCompleted = removeOffheapListenerAfterCheckpoint(grpsToStop);
 
             doInParallel(
                 parallelismLvl,
@@ -2699,6 +2701,9 @@ public class GridCacheProcessor extends GridProcessorAdapter {
         for (IgniteBiTuple<CacheGroupContext, Boolean> grp : grpsToStop)
             stopCacheGroup(grp.get1().groupId(), grp.get2());
 
+        if (checkpointCompleted && exchActions.deactivate() && sharedCtx.database() instanceof GridCacheDatabaseSharedManager)
+            ((GridCacheDatabaseSharedManager)sharedCtx.database()).recordCleanDeactivation();
+
         if (!sharedCtx.kernalContext().clientNode())
             sharedCtx.database().onCacheGroupsStopped(grpsToStop);
 
@@ -2712,15 +2717,18 @@ public class GridCacheProcessor extends GridProcessorAdapter {
      * Force checkpoint and remove offheap checkpoint listener after it was finished.
      *
      * @param grpToStop Cache group to stop.
+     * @return Whether a checkpoint completed successfully.
      */
-    private void removeOffheapListenerAfterCheckpoint(List<IgniteBiTuple<CacheGroupContext, Boolean>> grpToStop) {
+    private boolean removeOffheapListenerAfterCheckpoint(List<IgniteBiTuple<CacheGroupContext, Boolean>> grpToStop) {
         try {
-            sharedCtx.database().waitForCheckpoint(
+            return sharedCtx.database().waitForCheckpoint(
                 "caches stop", (fut) -> removeOffheapCheckpointListener(grpToStop)
             );
         }
         catch (IgniteCheckedException e) {
             U.error(log, "Failed to wait for checkpoint finish during cache stop.", e);
+
+            return false;
         }
     }
 
