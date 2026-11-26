@@ -17,10 +17,12 @@
 
 package org.apache.ignite.util;
 
+import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.UnaryOperator;
 import java.util.logging.Formatter;
 import java.util.logging.LogRecord;
@@ -29,11 +31,14 @@ import java.util.logging.StreamHandler;
 import java.util.regex.Pattern;
 import org.apache.ignite.Ignite;
 import org.apache.ignite.IgniteCache;
+import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.cluster.ClusterState;
+import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.DataStorageConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.IgniteInternalFuture;
+import org.apache.ignite.internal.management.defragmentation.DefragmentationTaskResult;
 import org.apache.ignite.internal.processors.cache.persistence.defragmentation.maintenance.DefragmentationParameters;
 import org.apache.ignite.internal.processors.cache.persistence.file.FileIOFactory;
 import org.apache.ignite.logger.java.JavaLogger;
@@ -41,11 +46,14 @@ import org.apache.ignite.maintenance.MaintenanceTask;
 import org.apache.ignite.testframework.GridTestUtils;
 import org.apache.ignite.testframework.ListeningTestLogger;
 import org.apache.ignite.testframework.LogListener;
+import org.apache.maven.surefire.shared.lang3.StringUtils;
 import org.junit.Test;
 
 import static org.apache.ignite.cluster.ClusterState.ACTIVE;
+import static org.apache.ignite.cluster.ClusterState.INACTIVE;
 import static org.apache.ignite.internal.commandline.CommandHandler.EXIT_CODE_INVALID_ARGUMENTS;
 import static org.apache.ignite.internal.commandline.CommandHandler.EXIT_CODE_OK;
+import static org.apache.ignite.internal.commandline.CommandHandler.EXIT_CODE_UNEXPECTED_ERROR;
 
 /** */
 public class GridCommandHandlerDefragmentationTest extends GridCommandHandlerClusterPerMethodAbstractTest {
@@ -71,6 +79,116 @@ public class GridCommandHandlerDefragmentationTest extends GridCommandHandlerClu
         cfg.getDataStorageConfiguration().setWalSegmentSize(512 * 1024).setWalSegments(3);
 
         return cfg;
+    }
+
+    /** Starts, monitors and cancels local defragmentation on all persistent servers from one endpoint. */
+    @Test
+    public void testDefragmentationInInactiveCluster() throws Exception {
+        blockCdl = new CountDownLatch(2);
+        waitCdl = new CountDownLatch(1);
+
+        for (int i = 0; i < 2; i++) {
+            AtomicBoolean paused = new AtomicBoolean();
+
+            startGrid(i, cfg -> {
+                DataStorageConfiguration storage = cfg.getDataStorageConfiguration();
+                FileIOFactory delegate = storage.getFileIOFactory();
+
+                storage.setFileIOFactory((file, modes) -> {
+                    if (file.getName().contains("dfrg") && paused.compareAndSet(false, true)) {
+                        blockCdl.countDown();
+
+                        try {
+                            waitCdl.await();
+                        }
+                        catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+
+                            throw new IOException(e);
+                        }
+                    }
+
+                    return delegate.create(file, modes);
+                });
+            });
+        }
+
+        IgniteEx node = grid(0);
+        String port = connectorPort(node);
+
+        node.cluster().state(ACTIVE);
+
+        if (cliCommandHandler())
+            assertEquals(EXIT_CODE_UNEXPECTED_ERROR, execute("--port", port, "--defragmentation", "start"));
+
+        IgniteCache<Integer, Integer> cache = node.getOrCreateCache(new CacheConfiguration<Integer, Integer>(DEFAULT_CACHE_NAME)
+            .setBackups(1));
+
+        awaitPartitionMapExchange();
+
+        for (int i = 0; i < 64; i++)
+            cache.put(i, i);
+
+        node.cluster().state(INACTIVE);
+
+        IgniteInternalFuture<Integer> cancelFut;
+
+        try {
+            assertEquals(EXIT_CODE_OK, execute("--port", port, "--defragmentation", "start", "--caches", DEFAULT_CACHE_NAME));
+
+            assertDefragmentationResult("Local defragmentation started.");
+            assertTrue(GridTestUtils.waitForCondition(() -> blockCdl.getCount() == 0, getTestTimeout()));
+
+            assertEquals(EXIT_CODE_OK, execute("--port", port, "--defragmentation", "status"));
+
+            assertDefragmentationResult("Local defragmentation is running.");
+
+            cancelFut = GridTestUtils.runAsync(() -> execute("--port", port, "--defragmentation", "cancel"));
+
+            assertTrue(GridTestUtils.waitForCondition(() -> {
+                try {
+                    for (int i = 0; i < 2; i++) {
+                        String progress = grid(i).context().defragmentation().status().toString();
+
+                        if (!progress.contains("Local defragmentation cancellation requested."))
+                            return false;
+                    }
+
+                    return true;
+                }
+                catch (IgniteCheckedException e) {
+                    throw new AssertionError(e);
+                }
+            }, getTestTimeout()));
+        }
+        finally {
+            waitCdl.countDown();
+        }
+
+        assertEquals(EXIT_CODE_OK, (int)cancelFut.get(getTestTimeout()));
+        assertDefragmentationResult("Defragmentation cancelled successfully.");
+
+        assertEquals(EXIT_CODE_OK, execute("--port", port, "--defragmentation", "status"));
+        assertDefragmentationResult("Local defragmentation cancelled.");
+
+        assertEquals(EXIT_CODE_OK, execute("--port", port, "--defragmentation", "start"));
+        assertTrue(GridTestUtils.waitForCondition(() -> !grid(0).context().defragmentation().inProgress()
+            && !grid(1).context().defragmentation().inProgress(), getTestTimeout()));
+
+        assertEquals(EXIT_CODE_OK, execute("--port", port, "--defragmentation", "status"));
+        assertDefragmentationResult("Local defragmentation completed.");
+
+        node.cluster().state(ACTIVE);
+
+        assertEquals(Integer.valueOf(0), node.cache(DEFAULT_CACHE_NAME).get(0));
+    }
+
+    /** @param expectedMessage Message expected from each of the two servers. */
+    private void assertDefragmentationResult(String expectedMessage) {
+        DefragmentationTaskResult result = (DefragmentationTaskResult)lastOperationResult;
+
+        assertTrue(result.getMessage(), result.isSuccess());
+        assertEquals(result.getMessage(), 2, StringUtils.countMatches(result.getMessage(), expectedMessage));
     }
 
     /**

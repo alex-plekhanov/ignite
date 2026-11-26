@@ -42,6 +42,14 @@ public interface IgniteDefragmentation {
     ScheduleResult schedule(List<String> cacheNames) throws IgniteCheckedException;
 
     /**
+     * Starts local defragmentation in the background after reserving storage on this node.
+     *
+     * @param cacheNames Caches to defragment. An empty list selects all persistent user caches on this node.
+     * @throws IgniteCheckedException If local defragmentation cannot start.
+     */
+    void startLocalDefragmentation(List<String> cacheNames) throws IgniteCheckedException;
+
+    /**
      * Cancel scheduled or ongoing defragmentation.
      * @return Result of the cancellation.
      * @throws IgniteCheckedException If failed.

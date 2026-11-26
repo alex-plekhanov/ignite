@@ -27,7 +27,7 @@ public class DefragmentationCancelCommand
     implements ComputeCommand<DefragmentationStatusCommandArg, DefragmentationTaskResult> {
     /** {@inheritDoc} */
     @Override public String description() {
-        return "Cancel scheduled or active PDS defragmentation on underlying node";
+        return "Cancel running PDS defragmentation or a scheduled task on the connected node";
     }
 
     /** {@inheritDoc} */

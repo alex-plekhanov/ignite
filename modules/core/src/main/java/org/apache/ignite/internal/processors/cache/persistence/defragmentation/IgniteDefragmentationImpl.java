@@ -17,6 +17,7 @@
 
 package org.apache.ignite.internal.processors.cache.persistence.defragmentation;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -39,6 +40,7 @@ import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.maintenance.MaintenanceAction;
 import org.apache.ignite.maintenance.MaintenanceRegistry;
 import org.apache.ignite.maintenance.MaintenanceTask;
+import org.apache.ignite.thread.IgniteThread;
 import org.jetbrains.annotations.Nullable;
 
 import static org.apache.ignite.internal.processors.cache.persistence.defragmentation.maintenance.DefragmentationParameters.DEFRAGMENTATION_MNTC_TASK_NAME;
@@ -76,14 +78,44 @@ public class IgniteDefragmentationImpl implements IgniteDefragmentation {
     }
 
     /** {@inheritDoc} */
+    @Override public void startLocalDefragmentation(List<String> cacheNames) throws IgniteCheckedException {
+        List<String> caches = new ArrayList<>(cacheNames);
+        LocalOperation operation = reserveLocalDefragmentation();
+
+        try {
+            Thread thread = new IgniteThread(ctx.igniteInstanceName(), "defragmentation-thread", () -> {
+                try {
+                    runLocalDefragmentation(operation, caches);
+                }
+                catch (IgniteCheckedException | RuntimeException e) {
+                    ctx.log(getClass()).error("Local defragmentation failed", e);
+                }
+            });
+
+            thread.setDaemon(true);
+            thread.start();
+        }
+        catch (RuntimeException | Error e) {
+            finishLocalOperation(operation, e);
+
+            throw e;
+        }
+    }
+
+    /** {@inheritDoc} */
     @Override public void defragmentLocally(List<String> cacheNames) throws IgniteCheckedException {
+        runLocalDefragmentation(reserveLocalDefragmentation(), cacheNames);
+    }
+
+    /** Reserves the local storage before returning control to the caller. */
+    private LocalOperation reserveLocalDefragmentation() throws IgniteCheckedException {
         IgniteCacheDatabaseSharedManager database = ctx.cache().context().database();
 
         if (!(database instanceof GridCacheDatabaseSharedManager))
             throw new IgniteCheckedException("Local defragmentation requires a persistent server.");
 
         GridCacheDatabaseSharedManager db = (GridCacheDatabaseSharedManager)database;
-        LocalOperation operation = new LocalOperation();
+        LocalOperation operation = new LocalOperation(db);
 
         synchronized (mux) {
             if (ctx.clientNode() || ctx.isStopping() || stopping || ctx.maintenanceRegistry().isMaintenanceMode())
@@ -91,9 +123,6 @@ public class IgniteDefragmentationImpl implements IgniteDefragmentation {
 
             if (localOperation != null)
                 throw new IgniteCheckedException("Local defragmentation is already running.");
-
-            if (!db.cleanlyDeactivated())
-                throw new IgniteCheckedException("Local storage requires a confirmed clean deactivation.");
 
             localOperation = operation;
 
@@ -104,8 +133,21 @@ public class IgniteDefragmentationImpl implements IgniteDefragmentation {
 
                 throw new IgniteCheckedException("Local defragmentation requires a stable inactive cluster.");
             }
+
+            if (!db.cleanlyDeactivated()) {
+                localOperation = null;
+
+                throw new IgniteCheckedException("Local storage requires a confirmed clean deactivation. " +
+                    "Activate and deactivate the cluster before retrying.");
+            }
         }
 
+        return operation;
+    }
+
+    /** Runs a reserved operation and releases its storage before completing it. */
+    private void runLocalDefragmentation(LocalOperation operation, List<String> cacheNames) throws IgniteCheckedException {
+        GridCacheDatabaseSharedManager db = operation.db;
         Throwable failure = null;
 
         try {
@@ -344,19 +386,25 @@ public class IgniteDefragmentationImpl implements IgniteDefragmentation {
         }
 
         LocalOperation operation;
+        boolean cancelRequested;
 
         synchronized (mux) {
             operation = localOperation;
 
             if (operation == null && lastLocalStatus != null)
                 return lastLocalStatus;
+
+            cancelRequested = operation != null && operation.cancelRequested;
         }
+
+        if (operation == null && ctx.state().clusterState().lastState() == ClusterState.INACTIVE)
+            throw new IgniteCheckedException("No local defragmentation has been started on this node.");
 
         if (operation == null)
             throw new IgniteCheckedException("Node is not in maintenance mode.");
 
         return statusSnapshot(operation.status(), operation.startTime, System.currentTimeMillis(),
-            "Local defragmentation is running.");
+            cancelRequested ? "Local defragmentation cancellation requested." : "Local defragmentation is running.");
     }
 
     /** Creates a detached snapshot of progress and timing. */
@@ -462,6 +510,9 @@ public class IgniteDefragmentationImpl implements IgniteDefragmentation {
 
     /** State owned by one local invocation from admission through storage cleanup. */
     private static class LocalOperation {
+        /** Source storage. */
+        private final GridCacheDatabaseSharedManager db;
+
         /** Time of admission. */
         private final long startTime = System.currentTimeMillis();
 
@@ -473,6 +524,11 @@ public class IgniteDefragmentationImpl implements IgniteDefragmentation {
 
         /** Cancellation requested before or during execution. Guarded by the service lock. */
         private boolean cancelRequested;
+
+        /** @param db Source storage. */
+        private LocalOperation(GridCacheDatabaseSharedManager db) {
+            this.db = db;
+        }
 
         /** @return Progress if a worker has been prepared. */
         private @Nullable Status status() {

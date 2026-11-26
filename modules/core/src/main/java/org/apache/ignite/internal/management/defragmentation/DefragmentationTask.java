@@ -18,18 +18,31 @@
 package org.apache.ignite.internal.management.defragmentation;
 
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteException;
+import org.apache.ignite.cluster.ClusterNode;
+import org.apache.ignite.compute.ComputeJob;
 import org.apache.ignite.compute.ComputeJobResult;
+import org.apache.ignite.internal.GridKernalContext;
 import org.apache.ignite.internal.management.defragmentation.DefragmentationCommand.DefragmentationCancelCommandArg;
 import org.apache.ignite.internal.management.defragmentation.DefragmentationCommand.DefragmentationStatusCommandArg;
 import org.apache.ignite.internal.processors.cache.persistence.defragmentation.IgniteDefragmentation;
+import org.apache.ignite.internal.processors.cluster.DiscoveryDataClusterState;
 import org.apache.ignite.internal.processors.task.GridInternal;
 import org.apache.ignite.internal.util.typedef.F;
+import org.apache.ignite.internal.util.typedef.internal.CU;
+import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.internal.visor.VisorJob;
 import org.apache.ignite.internal.visor.VisorMultiNodeTask;
+import org.apache.ignite.internal.visor.VisorTaskArgument;
 import org.jetbrains.annotations.Nullable;
+
+import static org.apache.ignite.cluster.ClusterState.INACTIVE;
+import static org.apache.ignite.internal.processors.cache.GridCacheUtils.extractDataStorage;
 
 /** */
 @GridInternal
@@ -38,32 +51,74 @@ public class DefragmentationTask extends VisorMultiNodeTask
     /** Serial version uid. */
     private static final long serialVersionUID = 0L;
 
+    /** Whether the command was mapped to all persistent servers. */
+    private boolean clusterWide;
+
+    /** {@inheritDoc} */
+    @Override protected Map<? extends ComputeJob, ClusterNode> map0(
+        List<ClusterNode> subgrid,
+        VisorTaskArgument<DefragmentationStatusCommandArg> arg
+    ) {
+        GridKernalContext ctx = ignite.context();
+        DiscoveryDataClusterState state = ctx.state().clusterState();
+        boolean maintenance = ctx.maintenanceRegistry().isMaintenanceMode();
+        boolean start = taskArg instanceof DefragmentationStartCommandArg;
+
+        if (start && (maintenance || state.transition() || state.state() != INACTIVE))
+            throw new IgniteException("Starting defragmentation requires a stable inactive cluster outside maintenance mode.");
+
+        clusterWide = !maintenance && state.lastState() == INACTIVE && !(taskArg instanceof DefragmentationScheduleCommandArg);
+
+        if (!clusterWide)
+            return super.map0(subgrid, arg);
+
+        Map<ComputeJob, ClusterNode> jobs = new LinkedHashMap<>();
+
+        for (ClusterNode node : subgrid) {
+            if (node.isClient() || !CU.isPersistenceEnabled(extractDataStorage(node, ctx.marshallerContext().jdkMarshaller(),
+                U.resolveClassLoader(ctx.config()))))
+                continue;
+
+            // Preserve cancellation of a scheduled task on the connected node only.
+            jobs.put(new DefragmentationJob(taskArg, debug, !arg.getNodes().contains(node.id())), node);
+        }
+
+        if (jobs.isEmpty())
+            throw new IgniteException("No persistent server nodes are available for defragmentation.");
+
+        return jobs;
+    }
+
     /** {@inheritDoc} */
     @Override protected VisorJob<DefragmentationStatusCommandArg, DefragmentationTaskResult> job(
         DefragmentationStatusCommandArg arg
     ) {
-        return new DefragmentationJob(arg, debug);
+        return new DefragmentationJob(arg, debug, false);
     }
 
     /** {@inheritDoc} */
     @Nullable @Override protected DefragmentationTaskResult reduce0(List<ComputeJobResult> results) {
-        if (taskArg instanceof DefragmentationScheduleCommandArg) {
+        if (clusterWide || taskArg instanceof DefragmentationScheduleCommandArg) {
             StringBuilder msg = new StringBuilder();
+            boolean success = true;
 
             for (ComputeJobResult res : results) {
                 msg.append(res.getNode().consistentId()).append(":\n");
 
-                if (res.getData() == null)
-                    msg.append("    err=").append(res.getException()).append('\n');
-                else {
-                    DefragmentationTaskResult data = res.getData();
+                DefragmentationTaskResult data = res.getData();
 
+                if (data == null) {
+                    success = false;
+                    msg.append("    err=").append(res.getException()).append('\n');
+                }
+                else {
+                    success &= data.isSuccess();
                     msg.append("    success=").append(data.isSuccess()).append('\n');
                     msg.append("    msg=").append(data.getMessage()).append('\n');
                 }
             }
 
-            return new DefragmentationTaskResult(true, msg.toString());
+            return new DefragmentationTaskResult(!clusterWide || success, msg.toString());
         }
 
         assert results.size() == 1;
@@ -81,14 +136,20 @@ public class DefragmentationTask extends VisorMultiNodeTask
         /** Serial version uid. */
         private static final long serialVersionUID = 0L;
 
+        /** Whether cancellation is restricted to a running local operation. */
+        private final boolean cancelLocalOnly;
+
         /**
          * Create job with specified argument.
          *
          * @param arg Job argument.
          * @param debug Flag indicating whether debug information should be printed into node log.
+         * @param cancelLocalOnly Whether cancellation is restricted to a running local operation.
          */
-        protected DefragmentationJob(@Nullable DefragmentationStatusCommandArg arg, boolean debug) {
+        protected DefragmentationJob(@Nullable DefragmentationStatusCommandArg arg, boolean debug, boolean cancelLocalOnly) {
             super(arg, debug);
+
+            this.cancelLocalOnly = cancelLocalOnly;
         }
 
         /** {@inheritDoc} */
@@ -98,6 +159,9 @@ public class DefragmentationTask extends VisorMultiNodeTask
             if (arg instanceof DefragmentationScheduleCommandArg)
                 return runSchedule((DefragmentationScheduleCommandArg)arg);
 
+            if (arg instanceof DefragmentationStartCommandArg)
+                return runStart((DefragmentationStartCommandArg)arg);
+
             if (arg instanceof DefragmentationCancelCommandArg)
                 return runCancel();
 
@@ -105,6 +169,20 @@ public class DefragmentationTask extends VisorMultiNodeTask
                 return runStatus();
 
             throw new IllegalArgumentException("Operation: " + arg);
+        }
+
+        /** Starts defragmentation in the background on this node. */
+        private DefragmentationTaskResult runStart(DefragmentationStartCommandArg arg) {
+            List<String> caches = F.isEmpty(arg.caches()) ? Collections.emptyList() : Arrays.asList(arg.caches());
+
+            try {
+                ignite.context().defragmentation().startLocalDefragmentation(caches);
+
+                return new DefragmentationTaskResult(true, "Local defragmentation started.");
+            }
+            catch (IgniteCheckedException e) {
+                return new DefragmentationTaskResult(false, e.getMessage());
+            }
         }
 
         /** */
@@ -152,6 +230,13 @@ public class DefragmentationTask extends VisorMultiNodeTask
             final IgniteDefragmentation defragmentation = ignite.context().defragmentation();
 
             try {
+                if (cancelLocalOnly) {
+                    boolean cancelled = defragmentation.cancelLocalDefragmentation();
+
+                    return new DefragmentationTaskResult(true, cancelled ? "Defragmentation cancelled successfully."
+                        : "No running local defragmentation on this node.");
+                }
+
                 final IgniteDefragmentation.CancelResult cancelResult = defragmentation.cancel();
 
                 String msg;
